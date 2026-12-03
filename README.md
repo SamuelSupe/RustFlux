@@ -232,6 +232,8 @@ S3 集成测试使用已创建、可写的测试 Bucket 和独立随机前缀。
 
 `repairs_and_isolates_failed_compute_without_losing_accepted_input` 在 OrbStack + RustFS 上启动三个控制节点，验证修正 SQL 后使用原输入重试、隔离后同分片继续消费、双路游标独立推进，以及控制副本切换和重启后仍能读取隔离帧。
 
+跨版本压测时，将两个 release 可执行文件保存到独立路径并核对 SHA-256。运行进程级集成测试时，可用 `RUSTFLUX_TEST_BINARY` 指定其中一个文件的绝对路径，默认使用 Cargo 为当前测试构建的可执行文件。
+
 `serverless::` 用例使用生产槽位指标管理本地 Worker 子进程，验证真实进程归零、写入与窗口唤醒、新 PostgreSQL 数据库从 RustFS 清单恢复、跨分片事件时间 Join 和 HTTP inbox 重试去重。
 
 `oversized_manifest_import_resumes_and_preserves_window_outputs` 验证 96 个窗口共享一个 v2 计划，再从 RustFS 恢复同一数据的超过 16 MiB 的 v1 最终清单，中途重启控制面后续传，核对窗口、回执与两路输出。`watermark_stall_enforces_stream_window_budgets_after_wal_drains` 分别验证窗口数和字节额度都能触发反压，推进 watermark 后恢复写入并回收额度。

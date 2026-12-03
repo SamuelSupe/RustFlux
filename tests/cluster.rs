@@ -121,7 +121,9 @@ impl Process {
         members: &str,
         control: Option<(usize, &Path)>,
     ) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_rustflux"));
+        let binary = std::env::var_os("RUSTFLUX_TEST_BINARY")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_rustflux").into());
+        let mut command = Command::new(binary);
         command
             .arg(role)
             .env("RUSTFLUX_BIND", bind.to_string())
