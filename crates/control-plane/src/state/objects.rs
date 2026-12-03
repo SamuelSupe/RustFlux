@@ -114,7 +114,7 @@ impl Stream {
 }
 
 impl Pending {
-    fn transient_object(&self) -> Option<String> {
+    pub(super) fn transient_object(&self) -> Option<String> {
         let compute = self.compute.as_ref()?;
         let id = &self.data.receipt.batch_id;
         if self.window.is_some() {

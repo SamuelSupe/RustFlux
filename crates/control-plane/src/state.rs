@@ -73,6 +73,8 @@ struct Stream {
     shards: BTreeMap<u16, Shard>,
     dedup: BTreeMap<String, Dedup>,
     #[serde(skip)]
+    omitted_receipts: usize,
+    #[serde(skip)]
     dedup_expirations: BTreeSet<(u64, String)>,
     #[serde(default)]
     rates: Rates,
@@ -1006,6 +1008,7 @@ impl Catalog {
         keys
     }
 
+    #[cfg(feature = "raft")]
     pub(crate) fn has_gc(&self, now: u64) -> bool {
         let now = now.max(self.clock);
         self.garbage.iter().any(|key| !self.object_pinned(key)) || self.expirations.due(now)
@@ -1080,6 +1083,7 @@ impl Stream {
             window_rejections: 0,
             shards: BTreeMap::new(),
             dedup: BTreeMap::new(),
+            omitted_receipts: 0,
             dedup_expirations: BTreeSet::new(),
             rates: Rates::default(),
             last_claim: [0, 0],

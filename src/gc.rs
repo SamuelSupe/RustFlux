@@ -3,7 +3,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use control_plane::{
     AGGREGATE_OBJECTS, CHECKPOINT_SWEEP_LIMIT, Client, Command, Control, GC_BATCH_LIMIT,
-    MANIFEST_OBJECTS, OUTBOX_OBJECTS, Reply, Request, ResponseBody, WAL_OBJECTS,
+    MANIFEST_OBJECTS, OUTBOX_OBJECTS, Request, ResponseBody, WAL_OBJECTS,
     WINDOW_CHECKPOINT_OBJECTS,
 };
 use futures::{StreamExt, TryStreamExt, stream};
@@ -26,7 +26,7 @@ pub async fn run(
         while control.is_leader() && !*stop.borrow() {
             let more = tokio::select! {
                 _ = stop.changed() => return,
-                more = collect(&client, &store) => more,
+                more = collect(&control, &client, &store) => more,
             };
             if !more {
                 break;
@@ -35,9 +35,19 @@ pub async fn run(
     }
 }
 
-async fn collect(client: &Client, store: &Operator) -> bool {
-    match client.write(Command::Collect { now: 0 }).await {
-        Ok(Reply::Garbage(keys)) if !keys.is_empty() => {
+async fn collect(_control: &Control, client: &Client, store: &Operator) -> bool {
+    #[cfg(not(feature = "raft"))]
+    let page = _control.collect_page().await;
+    #[cfg(feature = "raft")]
+    let page = client
+        .write(Command::Collect { now: 0 })
+        .await
+        .and_then(|r| match r {
+            control_plane::Reply::Garbage(keys) => Ok((keys, false)),
+            _ => anyhow::bail!("unexpected GC reply"),
+        });
+    match page {
+        Ok((keys, more)) => {
             let fetched = keys.len();
             let objects = delete(store, keys).await;
             let deleted = objects.len();
@@ -47,13 +57,12 @@ async fn collect(client: &Client, store: &Operator) -> bool {
                 tracing::warn!(%error, "could not commit object deletion");
                 return false;
             }
-            fetched >= GC_BATCH_LIMIT && deleted == fetched
+            more || (fetched >= GC_BATCH_LIMIT && deleted == fetched)
         }
         Err(error) => {
             tracing::debug!(%error, "object collection unavailable");
             false
         }
-        _ => false,
     }
 }
 

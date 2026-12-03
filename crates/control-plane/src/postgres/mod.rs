@@ -1,5 +1,8 @@
+mod collect;
 mod pool;
 mod projection;
+mod receipts;
+mod references;
 mod transaction;
 
 use super::*;
@@ -29,6 +32,17 @@ impl Control {
         transaction::lock(&tx, None).await?;
         control.durability(&tx).await?;
         tx.batch_execute(include_str!("schema.sql")).await?;
+        let indexed: bool = tx
+            .query_one(
+                "SELECT to_regclass('rustflux_group_counts') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !indexed {
+            tx.batch_execute(include_str!("maintenance.sql")).await?;
+        }
+        while references::refresh(&tx, None).await? {}
         tx.commit().await?;
         client.release();
 
@@ -59,7 +73,21 @@ impl Control {
         Ok(())
     }
 
+    pub async fn collect_page(&self) -> Result<(Vec<String>, bool)> {
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await?;
+        self.durability(&tx).await?;
+        transaction::lock(&tx, None).await?;
+        let page = collect::page(&tx, database_time(&tx).await?).await?;
+        tx.commit().await?;
+        client.release();
+        Ok(page)
+    }
+
     async fn write(&self, mut command: Command) -> Result<Reply> {
+        if matches!(command, Command::Collect { .. }) {
+            return Ok(Reply::Garbage(self.collect_page().await?.0));
+        }
         let scope = Scope::for_write(&command);
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
@@ -74,12 +102,21 @@ impl Control {
             }
         }
         transaction::lock(&tx, scope.as_ref()).await?;
+        let now = database_time(&tx).await?;
         let projected = projection.is_some();
         let (mut old, mut catalog) = if let Some(projection) = projection {
-            projection.load(&tx).await?
+            projection.load(&tx, now).await?
         } else {
-            let old = transaction::write_rows(&tx, scope.as_ref(), &command).await?;
-            let catalog = Catalog::pg_unpack(&old)?;
+            let mut old = transaction::write_rows(&tx, scope.as_ref()).await?;
+            let counts = if let Command::Commit { parts, .. } = &command {
+                receipts::for_commit(&tx, &mut old, parts).await?
+            } else {
+                vec![]
+            };
+            let mut catalog = Catalog::pg_unpack(&old)?;
+            for (name, count) in counts {
+                catalog.pg_receipt_count(&name, count)?;
+            }
             (old, catalog)
         };
         let chunks = match &command {
@@ -101,14 +138,11 @@ impl Control {
             transaction::restore_chunks(&tx, &mut old, name).await?;
             catalog = Catalog::pg_unpack(&old)?;
         }
-        let now = database_time(&tx).await?.max(catalog.pg_clock());
+        let now = now.max(catalog.pg_clock());
         stamp(&mut command, now);
         let empty = match &command {
             Command::Claim { lane, token, .. } if !catalog.can_claim(*lane, token, now) => {
                 Some(Reply::Work(Box::new(None)))
-            }
-            Command::Collect { .. } if !catalog.has_gc(now) && !catalog.pg_over_receipt_cap() => {
-                Some(Reply::Garbage(vec![]))
             }
             Command::Reconcile { .. } if !catalog.needs_reconcile(now) => Some(Reply::Unit(Ok(()))),
             Command::CheckpointBarrier { .. } if !catalog.checkpoint_due(now) => {
@@ -176,13 +210,13 @@ impl Control {
             .start()
             .await?;
         let now = database_time(&tx).await?;
-        let mut rows = transaction::admission(&tx, stream, key).await?;
+        let mut rows = receipts::admission(&tx, stream, key).await?;
         let mut catalog = Catalog::pg_unpack(&rows)?;
         if let Some(target) = catalog.route_target(stream) {
-            rows.extend(transaction::admission(&tx, target, None).await?);
+            rows.extend(receipts::admission(&tx, target, None).await?);
             catalog = Catalog::pg_unpack(&rows)?;
         }
-        let result = if transaction::quota_blocks(&rows, stream, key, now.max(catalog.pg_clock()))?
+        let result = if receipts::full(&tx, &rows, stream, key, now.max(catalog.pg_clock())).await?
         {
             Err(Problem::Full)
         } else {
@@ -213,17 +247,19 @@ impl Control {
                 key,
                 digest,
             } => self.admit(&stream, key.as_deref(), digest).await,
-            Request::CheckpointOrphans(mut objects) => {
-                objects.truncate(CHECKPOINT_SWEEP_LIMIT);
-                let wal: Vec<_> = objects
-                    .iter()
-                    .filter(|o| o.starts_with(WAL_OBJECTS))
-                    .cloned()
-                    .collect();
-                self.read(ReadScope::Operations { objects: &wal }, |c, _| {
-                    ResponseBody::CheckpointOrphans(c.checkpoint_orphans(objects))
-                })
-                .await
+            Request::CheckpointOrphans(objects) => {
+                let mut client = self.pool.get().await?;
+                let tx = client
+                    .build_transaction()
+                    .isolation_level(IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start()
+                    .await?;
+                database_time(&tx).await?;
+                let keys = references::orphans(&tx, objects).await?;
+                tx.commit().await?;
+                client.release();
+                Ok(ResponseBody::CheckpointOrphans(keys))
             }
         }
     }
@@ -323,7 +359,8 @@ async fn database_time(tx: &Transaction<'_>) -> Result<u64> {
         .query_one(
             "SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint, NOT pg_is_in_recovery(),
                 (SELECT body FROM rustflux_catalog_v1 WHERE field='time'
-                    AND kind IN (1,2) ORDER BY length(body) DESC, body DESC LIMIT 1)",
+                    AND kind IN (1,2) ORDER BY length(body) DESC, body DESC LIMIT 1),
+                 (SELECT body FROM rustflux_catalog_v1 WHERE kind=0 AND owner='' AND field='clock')",
             &[],
         )
         .await?;
@@ -336,11 +373,16 @@ async fn database_time(tx: &Transaction<'_>) -> Result<u64> {
         .map(serde_json::from_slice::<u64>)
         .transpose()?
         .unwrap_or(0);
-    Ok(u64::try_from(row.get::<_, i64>(0))?.max(floor))
+    let global = row
+        .get::<_, Option<&[u8]>>(3)
+        .map(serde_json::from_slice::<u64>)
+        .transpose()?
+        .unwrap_or(0);
+    Ok(u64::try_from(row.get::<_, i64>(0))?.max(floor).max(global))
 }
 
 async fn metrics(State(control): State<Control>) -> Response {
-    let result = time::timeout(Duration::from_secs(2),control.read(ReadScope::Operations { objects: &[] }, |c,now| {
+    let result = time::timeout(Duration::from_secs(2),control.read(ReadScope::Metrics, |c,now| {
         let d=c.demand(now);
         let mut body=format!("# TYPE rustflux_worker_demand gauge\nrustflux_worker_demand{{lane=\"raw\"}} {}\nrustflux_worker_demand{{lane=\"compute\"}} {}\n# TYPE rustflux_warm_slots gauge\nrustflux_warm_slots {}\n# TYPE rustflux_warm_pool_target gauge\nrustflux_warm_pool_target {}\n",d.raw,d.compute,d.warm_slots,d.warm_target);
         c.write_window_metrics(&mut body,now); body

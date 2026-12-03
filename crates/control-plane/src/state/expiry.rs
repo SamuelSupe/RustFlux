@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use super::{Catalog, Stream};
 
 const EXPIRE_LIMIT: usize = 32_768;
-pub(super) const MAX_COMMIT_RECEIPTS: usize = 16_384;
+pub(crate) const MAX_COMMIT_RECEIPTS: usize = 16_384;
 pub(crate) const MAX_STREAM_DEDUP_ENTRIES: usize = 262_144;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -40,6 +40,10 @@ impl Expirations {
 }
 
 impl Stream {
+    pub(super) fn receipt_count(&self) -> usize {
+        self.dedup.len() + self.omitted_receipts
+    }
+
     pub(super) fn schedule_dedup_expiry(&mut self, previous: u64, deadline: u64, key: String) {
         if previous != u64::MAX {
             self.dedup_expirations.remove(&(previous, key.clone()));
@@ -52,12 +56,12 @@ impl Stream {
     // At capacity, this many finite receipts must have expired before a new key fits.
     // A stream containing only pinned receipts may have no such deadline.
     pub(super) fn dedup_slot_deadline(&self) -> Option<u64> {
-        let offset = self.dedup.len().checked_sub(MAX_STREAM_DEDUP_ENTRIES)?;
+        let offset = self.receipt_count().checked_sub(MAX_STREAM_DEDUP_ENTRIES)?;
         self.dedup_expirations.iter().nth(offset).map(|(at, _)| *at)
     }
 
     pub(super) fn dedup_full(&self, key: &str, now: u64) -> bool {
-        self.dedup.len() >= MAX_STREAM_DEDUP_ENTRIES
+        self.receipt_count() >= MAX_STREAM_DEDUP_ENTRIES
             && !self.dedup.contains_key(key)
             && self.dedup_slot_deadline().is_none_or(|at| at > now)
     }
@@ -68,7 +72,7 @@ impl Stream {
         expirations: &mut Expirations,
         evict_through: u64,
     ) {
-        while self.dedup.len() > MAX_STREAM_DEDUP_ENTRIES
+        while self.receipt_count() > MAX_STREAM_DEDUP_ENTRIES
             && self
                 .dedup_expirations
                 .first()

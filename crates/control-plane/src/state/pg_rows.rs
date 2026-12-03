@@ -2,7 +2,7 @@ use super::*;
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 
-pub(crate) use super::expiry::MAX_STREAM_DEDUP_ENTRIES;
+pub(crate) use super::expiry::{MAX_COMMIT_RECEIPTS, MAX_STREAM_DEDUP_ENTRIES};
 
 pub(crate) const GLOBAL: i16 = 0;
 pub(crate) const STREAM: i16 = 1;
@@ -43,8 +43,21 @@ impl Catalog {
             .map(|(target, _)| target)
     }
 
-    pub(crate) fn pg_over_receipt_cap(&self) -> bool {
-        self.receipts.len() > expiry::MAX_COMMIT_RECEIPTS
+    pub(crate) fn pg_final_cuts(&self, now: u64) -> Vec<&str> {
+        self.streams
+            .iter()
+            .filter(|(_, s)| s.checkpoint_due(now) && s.needs_final_checkpoint())
+            .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    pub(crate) fn pg_receipt_count(&mut self, owner: &str, total: usize) -> Result<()> {
+        if let Some(stream) = self.streams.get_mut(owner) {
+            stream.omitted_receipts = total
+                .checked_sub(stream.dedup.len())
+                .context("inconsistent receipt count")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn pg_restore_offset(&self, stream: &str) -> Option<u64> {
@@ -268,7 +281,7 @@ impl Catalog {
                     put(&mut rows, STREAM, &name, key, &true)?;
                 }
             }
-            if stream.dedup.len() >= MAX_STREAM_DEDUP_ENTRIES {
+            if stream.receipt_count() >= MAX_STREAM_DEDUP_ENTRIES {
                 put(
                     &mut rows,
                     STREAM,
@@ -339,4 +352,76 @@ impl Catalog {
         }
         Ok(rows)
     }
+}
+
+pub(crate) fn expire_object(bytes: &[u8], now: u64, trim: bool) -> Result<Option<Vec<u8>>> {
+    let mut object: ObjectState = decode(bytes)?;
+    if object.upload.is_some_and(|at| at != u64::MAX && at <= now) {
+        object.upload = None;
+        object.garbage = true;
+    }
+    if trim
+        || object
+            .receipt
+            .as_ref()
+            .is_some_and(|(at, _)| *at != u64::MAX && *at <= now)
+    {
+        object.receipt = None;
+    }
+    if object.upload.is_none()
+        && object.references.is_none()
+        && object.receipt.is_none()
+        && !object.garbage
+    {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_vec(&object)?))
+}
+
+pub(crate) type Plans = Arc<[Arc<Compute>]>;
+
+pub(crate) fn object_refs(
+    name: &str,
+    field: &str,
+    bytes: &[u8],
+    plans: Option<Plans>,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut pins = Vec::new();
+    let mut live = Vec::new();
+    if field == "0" {
+        let stream: Stream = crate::snapshot_codec::read(bytes)?;
+        let (protected, manifests) = stream.checkpoints.pg_references(name);
+        pins.extend(protected);
+        live = manifests;
+        live.extend(
+            stream
+                .shards
+                .values()
+                .filter_map(|s| s.compute.lease.as_ref()?.checkpoint_object.clone()),
+        );
+    } else if field == "restore" {
+        let stage: restore::StagedRestore = decode(bytes)?;
+        live.push(crate::manifest_key(name, stage.source.epoch));
+    } else if field.starts_with("i:") {
+        let isolation: Isolation = decode(bytes)?;
+        let mut keys = HashSet::new();
+        recovery::pin_inputs(&isolation.input, &mut keys);
+        pins.extend(keys);
+    } else if field.starts_with("b:") {
+        let batch: Pending = crate::snapshot_codec::decode_manifest(plans, || decode(bytes))?;
+        live.extend(batch.transient_object());
+    } else if let Some(window) = field.strip_prefix("w:") {
+        let (shard, key) = window
+            .split_once(':')
+            .context("invalid window reference key")?;
+        let w: Window = crate::snapshot_codec::decode_manifest(plans, || decode(bytes))?;
+        if w.compute.sink.uses_outbox() {
+            live.push(outbox_key(&window_id(name, shard.parse()?, key)));
+        }
+        live.extend(w.aggregate.map(|s| s.object));
+        live.extend(w.batches.into_iter().map(|d| d.object));
+    } else {
+        bail!("unknown reference source");
+    }
+    Ok((pins, live))
 }

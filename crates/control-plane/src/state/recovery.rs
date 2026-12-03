@@ -192,7 +192,7 @@ impl Shard {
     }
 }
 
-fn pin_inputs(input: &IsolatedInput, keys: &mut HashSet<String>) {
+pub(super) fn pin_inputs(input: &IsolatedInput, keys: &mut HashSet<String>) {
     match input {
         IsolatedInput::Batch { data } => {
             keys.insert(data.object.clone());

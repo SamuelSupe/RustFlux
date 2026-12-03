@@ -12,6 +12,7 @@ pub(super) enum Projection<'a> {
     Claim(Lane),
     Reconcile,
     Barrier,
+    Manifest(&'a str),
     Completion(&'a crate::WorkId),
     Deleted(&'a [String]),
     Warm,
@@ -25,6 +26,9 @@ impl<'a> Projection<'a> {
             Command::CheckpointBarrier { .. } => Self::Barrier,
             Command::Complete { work, .. } | Command::CompletePrefix { work, .. } => {
                 Self::Completion(work)
+            }
+            Command::PublishManifest { stream, .. } | Command::RejectManifest { stream, .. } => {
+                Self::Manifest(stream)
             }
             Command::Warm { .. } => Self::Warm,
             Command::Deleted { objects } => Self::Deleted(objects),
@@ -47,27 +51,36 @@ impl<'a> Projection<'a> {
         })
     }
 
-    pub(super) async fn load(&self, tx: &Transaction<'_>) -> Result<(Rows, Catalog)> {
+    pub(super) async fn load(&self, tx: &Transaction<'_>, now: u64) -> Result<(Rows, Catalog)> {
         let owners = if let Some((field, _)) = self.idle_check() {
             tx.query("SELECT owner FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field=$1", &[&field])
                 .await?.into_iter().map(|r| r.get(0)).collect::<Vec<String>>()
         } else if let Self::Completion(work) = self {
             vec![work.stream.clone()]
+        } else if let Self::Manifest(name) = self {
+            vec![(*name).to_owned()]
         } else {
             vec![]
         };
-        // The final recovery point includes the candidate stream's live dedup receipts.
-        let receipts = matches!(self, Self::Barrier);
         let mut old = transaction::rows(
             tx.query(
                 "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
              (kind=0 AND owner='' AND field IN ('clock','warm','gc')) OR
-             (kind=1 AND owner=ANY($1) AND ($2 OR (field NOT LIKE 'd:%' AND field<>'h:quota')))",
-                &[&owners, &receipts],
+             (kind=1 AND owner=ANY($1) AND field NOT LIKE 'd:%' AND field<>'h:quota')",
+                &[&owners],
             )
             .await?,
         );
         let mut catalog = Catalog::pg_unpack(&old)?;
+        if matches!(self, Self::Barrier) {
+            let final_cuts = catalog.pg_final_cuts(now.max(catalog.pg_clock()));
+            if !final_cuts.is_empty() {
+                old.extend(transaction::rows(tx.query(
+                    "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=ANY($1)
+                     AND (field LIKE 'd:%' OR field='h:quota')", &[&final_cuts]).await?));
+                catalog = Catalog::pg_unpack(&old)?;
+            }
+        }
         if let Self::Deleted(objects) = self {
             include_objects(tx, objects, &mut old, &mut catalog).await?;
         } else if let Self::Completion(work) = self {

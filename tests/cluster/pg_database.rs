@@ -212,7 +212,7 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
     let mut client =
         control_plane::Client::new(Client::new(), vec![local.clone()], INTERNAL.into());
     client.use_local(local, backend);
-    let object = "wal/shared".to_owned();
+    let object = format!("wal/{}", Uuid::now_v7());
     let mut parts = Vec::new();
     for (i, name) in ["left", "right"].into_iter().enumerate() {
         let pipeline = serde_json::from_value(serde_json::json!({
@@ -292,6 +292,28 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
             assert_eq!(keys, vec![object.clone()]);
         }
     }
+    // The same retired WAL may still be pinned by two independent quarantine records.
+    for (i, name) in ["left", "right"].iter().enumerate() {
+        let input = serde_json::json!({"failure":{"id":1,"shard":0,"target":{"Batch":1},"failed_at":1,"reason":"bad row","requires_action":true},
+            "isolated_at":1,"input":{"type":"batch","data":{"object":object,"frame":raw_part(name,8).frame,
+            "content_type":NDJSON,"schema_version":null,"receipt":receipts[i].as_ref().unwrap()}}});
+        dbs.execute(&format!("INSERT INTO rustflux_catalog_v1(kind,owner,field,body) VALUES(1,'{name}','i:1',convert_to('{input}','UTF8'))"))?;
+    }
+    for name in ["left", "right"] {
+        assert!(
+            matches!(client.write(Cmd::Collect {now:0}).await?, Reply::Garbage(keys) if keys.is_empty())
+        );
+        assert!(
+            matches!(client.request(control_plane::Request::CheckpointOrphans(vec![object.clone()])).await?,
+            control_plane::ResponseBody::CheckpointOrphans(keys) if keys.is_empty())
+        );
+        dbs.execute(&format!(
+            "DELETE FROM rustflux_catalog_v1 WHERE kind=1 AND owner='{name}' AND field='i:1'"
+        ))?;
+    }
+    assert!(
+        matches!(client.write(Cmd::Collect {now:0}).await?, Reply::Garbage(keys) if keys==[object.clone()])
+    );
     assert!(matches!(
         client
             .write(Cmd::Deleted {
@@ -373,6 +395,13 @@ async fn orphan_scan_keeps_staged_manifest_and_pending_upload() -> Result<()> {
             .await?,
         ResponseBody::Write(Reply::RestoreOffset(Ok(0)))
     ));
+    // A previous writer can update a restore without supplying its derived references.
+    dbs.execute("UPDATE rustflux_catalog_v1 SET body=body WHERE kind=0 AND field='restore'")?;
+    assert!(
+        matches!(control.request(Request::CheckpointOrphans(vec![staged.clone(),orphan.clone()])).await?,
+        ResponseBody::CheckpointOrphans(keys) if keys.is_empty())
+    );
+    control.collect_page().await?;
     let ResponseBody::CheckpointOrphans(found) = control
         .request(Request::CheckpointOrphans(vec![
             staged,
@@ -435,16 +464,18 @@ async fn grouped_commit_crossing_receipt_limit_preserves_live_keys() -> Result<(
         };
         Ok(items)
     };
+    let escaped = commit("wal/escaped", &["x\0y"]).await?;
+    assert_eq!(escaped[0].as_ref().unwrap().batch_id, "x\0y");
     let seed = commit("wal/seed", &["seed"]).await?;
-    // Populate the durable catalog from one genuine receipt without 262,142 HTTP calls.
+    // Populate the durable catalog from one genuine receipt without 262,141 HTTP calls.
     dbs.execute(
         r#"INSERT INTO rustflux_catalog_v1 SELECT 1,'hot','d:'||to_json('old-'||i)::text,body
-        FROM rustflux_catalog_v1 CROSS JOIN generate_series(1,262142) i
+        FROM rustflux_catalog_v1 CROSS JOIN generate_series(1,262141) i
         WHERE kind=1 AND owner='hot' AND field='d:"seed"'"#,
     )?;
     let result = commit("wal/group", &["seed", "last", "overflow"]).await?;
     assert_eq!(result[0], seed[0]);
-    assert_eq!(result[1].as_ref().unwrap().seq_end, 2);
+    assert_eq!(result[1].as_ref().unwrap().seq_end, 3);
     assert_eq!(result[2], Err(Problem::Full));
     let admit = async |k: &str| {
         control
@@ -470,6 +501,72 @@ async fn grouped_commit_crossing_receipt_limit_preserves_live_keys() -> Result<(
     assert!(matches!(
         admit("overflow").await?,
         ResponseBody::Admit(Err(Problem::Full))
+    ));
+    // Two expired entries, including a key reused in the group; a pinned relay stays replayable.
+    dbs.execute(r#"UPDATE rustflux_catalog_v1 SET body=convert_to(jsonb_set(convert_from(body,'UTF8')::jsonb,
+        '{until}', CASE WHEN field='d:"old-3"' THEN '18446744073709551615'::jsonb ELSE '1'::jsonb END)::text,'UTF8')
+        WHERE kind=1 AND owner='hot' AND field IN ('d:"old-1"','d:"old-2"','d:"old-3"')"#)?;
+    let next = commit("wal/reclaim", &["old-1", "fresh", "extra", "old-3"]).await?;
+    assert_eq!(next[0].as_ref().unwrap().seq_end, 4);
+    assert_eq!(next[1].as_ref().unwrap().seq_end, 5);
+    assert_eq!(next[2], Err(Problem::Full));
+    assert_eq!(next[3], seed[0]);
+
+    dbs.execute(r#"UPDATE rustflux_catalog_v1 SET body=convert_to(jsonb_set(convert_from(body,'UTF8')::jsonb,
+        '{until}','1')::text,'UTF8') WHERE kind=1 AND owner='hot' AND field IN
+        (SELECT 'd:'||to_json('old-'||n)::text FROM generate_series(4,1503) n)"#)?;
+    assert!(control.collect_page().await?.1);
+    assert!(!control.collect_page().await?.1);
+    assert!(matches!(
+        admit("fresh").await?,
+        ResponseBody::Admit(Ok(Admission::Duplicate(_)))
+    ));
+    assert!(matches!(
+        admit("old-3").await?,
+        ResponseBody::Admit(Ok(Admission::Duplicate(_)))
+    ));
+    assert!(matches!(
+        admit("old-4").await?,
+        ResponseBody::Admit(Ok(Admission::Pipeline(_)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn group_receipt_overflow_keeps_newer_replies_and_wal_references() -> Result<()> {
+    use control_plane::{Command as Cmd, Control, Problem, Reply, Request, ResponseBody};
+    let dbs = Databases::new()?;
+    let control = Control::open_postgres(&dbs.url(false)).await?;
+    dbs.execute("INSERT INTO rustflux_catalog_v1(kind,owner,field,body)
+        SELECT 2,'wal/group-'||n,'object',convert_to(jsonb_build_object(
+            'references',1,'garbage',false,'upload',null,'receipt',jsonb_build_array(
+             (extract(epoch from statement_timestamp())*1000)::bigint+600000+n,'[]'::jsonb))::text,'UTF8')
+        FROM generate_series(1,16385) n")?;
+    assert_eq!(control.collect_page().await?, (vec![], false));
+    let replay = async |n| {
+        control
+            .request(Request::Write(Cmd::Commit {
+                object: format!("wal/group-{n}"),
+                parts: vec![],
+                now: 0,
+                limits: Default::default(),
+            }))
+            .await
+    };
+    assert!(matches!(
+        replay(1).await?,
+        ResponseBody::Write(Reply::Commit(Err(Problem::Expired)))
+    ));
+    assert!(matches!(replay(2).await?,ResponseBody::Write(Reply::Commit(Ok(r))) if r.is_empty()));
+    assert!(matches!(
+        control
+            .request(Request::Write(Cmd::Prepare {
+                object: "wal/group-1".into(),
+                now: 0
+            }))
+            .await?,
+        ResponseBody::Write(Reply::Unit(Err(Problem::Conflict)))
     ));
     Ok(())
 }

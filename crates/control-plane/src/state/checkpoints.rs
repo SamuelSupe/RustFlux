@@ -43,6 +43,21 @@ impl Published {
 }
 
 impl Checkpoints {
+    #[cfg(not(feature = "raft"))]
+    pub(super) fn pg_references(&self, name: &str) -> (BTreeSet<String>, Vec<String>) {
+        let mut pins = BTreeSet::new();
+        let mut manifests = Vec::new();
+        if let Some(pending) = &self.pending {
+            pins.extend(pending.objects());
+            manifests.push(manifest_key(name, pending.epoch));
+        }
+        if let Some(published) = &self.published {
+            pins.extend(published.objects.iter().cloned());
+            manifests.push(manifest_key(name, published.reference.epoch));
+        }
+        (pins, manifests)
+    }
+
     pub(super) fn latest(&self) -> Option<ManifestRef> {
         self.published
             .as_ref()
