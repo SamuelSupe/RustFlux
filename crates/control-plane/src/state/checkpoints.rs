@@ -43,7 +43,6 @@ impl Published {
 }
 
 impl Checkpoints {
-    #[cfg(not(feature = "raft"))]
     pub(super) fn pg_references(&self, name: &str) -> (BTreeSet<String>, Vec<String>) {
         let mut pins = BTreeSet::new();
         let mut manifests = Vec::new();

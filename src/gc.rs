@@ -35,17 +35,8 @@ pub async fn run(
     }
 }
 
-async fn collect(_control: &Control, client: &Client, store: &Operator) -> bool {
-    #[cfg(not(feature = "raft"))]
-    let page = _control.collect_page().await;
-    #[cfg(feature = "raft")]
-    let page = client
-        .write(Command::Collect { now: 0 })
-        .await
-        .and_then(|r| match r {
-            control_plane::Reply::Garbage(keys) => Ok((keys, false)),
-            _ => anyhow::bail!("unexpected GC reply"),
-        });
+async fn collect(control: &Control, client: &Client, store: &Operator) -> bool {
+    let page = control.collect_page().await;
     match page {
         Ok((keys, more)) => {
             let fetched = keys.len();

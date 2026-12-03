@@ -8,7 +8,6 @@ async fn concurrent_ingest_and_compute_survive_a_raw_backlog() -> Result<()> {
     const BATCHES: u64 = 640;
     let s3 = S3::from_env()?;
     let store = s3.operator()?;
-    let disk = tempfile::tempdir()?;
     let ports = (0..4)
         .map(|_| ReservePort::bind("127.0.0.1:0"))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -17,18 +16,11 @@ async fn concurrent_ingest_and_compute_survive_a_raw_backlog() -> Result<()> {
         .map(ReservePort::local_addr)
         .collect::<std::io::Result<Vec<_>>>()?;
     drop(ports);
-    let members = format!("1=http://{}", addresses[0]);
-    let raft_path = disk.path().join("raft.redb");
-    let control = Process::start(
-        "control",
-        addresses[0],
-        &s3,
-        &members,
-        Some((1, &raft_path)),
-    )?;
-    let _ingest = Process::start("ingest", addresses[1], &s3, &members, None)?;
+    let control_urls = format!("http://{}", addresses[0]);
+    let control = Process::start("control", addresses[0], &s3, &control_urls)?;
+    let _ingest = Process::start("ingest", addresses[1], &s3, &control_urls)?;
     let _compute = Process(
-        Process::command("compute", addresses[2], &s3, &members, None)
+        Process::command("compute", addresses[2], &s3, &control_urls)
             .env("RUSTFLUX_WORKER_SLOTS", "8")
             .spawn()?,
     );
@@ -123,7 +115,7 @@ async fn concurrent_ingest_and_compute_survive_a_raw_backlog() -> Result<()> {
 
     let raw_started = Instant::now();
     let _raw = Process(
-        Process::command("raw", addresses[3], &s3, &members, None)
+        Process::command("raw", addresses[3], &s3, &control_urls)
             .env("RUSTFLUX_WORKER_SLOTS", "8")
             .spawn()?,
     );
@@ -144,13 +136,7 @@ async fn concurrent_ingest_and_compute_survive_a_raw_backlog() -> Result<()> {
         raw_started.elapsed()
     );
     drop(control);
-    let _control = Process::start(
-        "control",
-        addresses[0],
-        &s3,
-        &members,
-        Some((1, &raft_path)),
-    )?;
+    let _control = Process::start("control", addresses[0], &s3, &control_urls)?;
     let restored = eventually("control restores progress after backlog drains", || async {
         Ok(Some(status(&http, &ingress, "backlog").await?))
     })

@@ -5,7 +5,6 @@ use super::*;
 async fn checkpoint_budget_can_be_raised_for_an_already_accepted_window() -> Result<()> {
     let s3 = S3::from_env()?;
     let op = s3.operator()?;
-    let disks = tempfile::tempdir()?;
     let addresses = (0..4)
         .map(|_| ReservePort::bind("127.0.0.1:0"))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -16,20 +15,12 @@ async fn checkpoint_budget_can_be_raised_for_an_already_accepted_window() -> Res
         .try_into()
         .expect("four addresses");
     drop(addresses);
-    let members = format!("1=http://{control_addr}");
-    let start_control = || {
-        Process::start(
-            "control",
-            control_addr,
-            &s3,
-            &members,
-            Some((1, &disks.path().join("control.redb"))),
-        )
-    };
+    let control_urls = format!("http://{control_addr}");
+    let start_control = || Process::start("control", control_addr, &s3, &control_urls);
     let control = start_control()?;
-    let _ingest = Process::start("ingest", ingest_addr, &s3, &members, None)?;
-    let _compute = Process::start("compute", compute_addr, &s3, &members, None)?;
-    let _raw = Process::start("raw", raw_addr, &s3, &members, None)?;
+    let _ingest = Process::start("ingest", ingest_addr, &s3, &control_urls)?;
+    let _compute = Process::start("compute", compute_addr, &s3, &control_urls)?;
+    let _raw = Process::start("raw", raw_addr, &s3, &control_urls)?;
     let ingress = format!("http://{ingest_addr}");
     let http = Client::builder().timeout(Duration::from_secs(4)).build()?;
     let h2 = Client::builder()

@@ -5,7 +5,6 @@ use super::*;
 async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Result<()> {
     let s3 = S3::from_env()?;
     let op = s3.operator()?;
-    let disks = tempfile::tempdir()?;
     let ports = (0..5)
         .map(|_| ReservePort::bind("127.0.0.1:0"))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -14,12 +13,10 @@ async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Resul
         .map(ReservePort::local_addr)
         .collect::<std::io::Result<Vec<_>>>()?;
     drop(ports);
-    let members = format!("1=http://{}", addrs[0]);
-    let control_path = disks.path().join("control.redb");
-    let control_process =
-        Process::start("control", addrs[0], &s3, &members, Some((1, &control_path)))?;
-    let _ingest = Process::start("ingest", addrs[1], &s3, &members, None)?;
-    let compute = Process::start("compute", addrs[2], &s3, &members, None)?;
+    let control_urls = format!("http://{}", addrs[0]);
+    let control_process = Process::start("control", addrs[0], &s3, &control_urls)?;
+    let _ingest = Process::start("ingest", addrs[1], &s3, &control_urls)?;
+    let compute = Process::start("compute", addrs[2], &s3, &control_urls)?;
     let http = Client::builder().timeout(Duration::from_secs(5)).build()?;
     let h2 = Client::builder()
         .timeout(Duration::from_secs(8))
@@ -221,7 +218,7 @@ async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Resul
     .await?;
     assert!(rescaled.rescale_epoch > held.lease_id);
     assert_eq!(rescaled.compute_cursor, first_state.compute_cursor);
-    let mut replacement = Process::start("warm", addrs[3], &s3, &members, None)?;
+    let mut replacement = Process::start("warm", addrs[3], &s3, &control_urls)?;
     eventually("replacement registered its warm slots", || async {
         let (_, demand) = leader(&http, &addrs[..1]).await?;
         Ok(demand
@@ -291,7 +288,7 @@ async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Resul
     assert_eq!(status(&http, &ingress, "join").await?.high_watermark, 0);
     assert!(!objects(&op, "wal/").await?.is_empty());
     let _raw = Process(
-        Process::command("raw", addrs[4], &s3, &members, None)
+        Process::command("raw", addrs[4], &s3, &control_urls)
             .env("RUSTFLUX_INGEST_URL", &ingress)
             .spawn()?,
     );
@@ -322,7 +319,7 @@ async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Resul
     let (_, demand) = leader(&http, &addrs[..1]).await?;
     assert!(demand.lines().any(|line| line == "rustflux_warm_slots 0"));
     drop(control_process);
-    let _control = Process::start("control", addrs[0], &s3, &members, Some((1, &control_path)))?;
+    let _control = Process::start("control", addrs[0], &s3, &control_urls)?;
     let awakened = eventually(
         "control replays timers and wakes the stream with zero compute workers",
         || async {
@@ -366,7 +363,7 @@ async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Resul
             .any(|value| value.parse::<usize>().is_ok_and(|slots| slots > 0))
     );
     assert!(objects(&op, "sink/aggregates/aggregate/").await?.is_empty());
-    let _compute = Process::start("compute", addrs[2], &s3, &members, None)?;
+    let _compute = Process::start("compute", addrs[2], &s3, &control_urls)?;
     for (prefix, expected) in [
         (
             "sink/aggregates/aggregate/",
@@ -391,7 +388,7 @@ async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Resul
         Ok(empty.then_some(()))
     })
     .await?;
-    eventually("Raft acknowledges checkpoint deletion", || async {
+    eventually("control acknowledges checkpoint deletion", || async {
         let reply = control
             .write(control_plane::Command::Collect { now: 0 })
             .await?;
@@ -413,7 +410,6 @@ async fn regrouped_window_inputs_preserve_staged_frames_and_per_batch_sql() -> R
     use control_plane::{Command, Lane, Reply, Task, checkpoint_key};
     let s3 = S3::from_env()?;
     let store = s3.operator()?;
-    let disk = tempfile::tempdir()?;
     let ports = (0..3)
         .map(|_| ReservePort::bind("127.0.0.1:0"))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -423,18 +419,12 @@ async fn regrouped_window_inputs_preserve_staged_frames_and_per_batch_sql() -> R
         .collect::<std::io::Result<Vec<_>>>()?;
     drop(ports);
     let control_url = format!("http://{}", addrs[0]);
-    let members = format!("1={control_url}");
-    let _node = Process::start(
-        "control",
-        addrs[0],
-        &s3,
-        &members,
-        Some((1, &disk.path().join("raft.redb"))),
-    )?;
-    let _ingest = Process::start("ingest", addrs[1], &s3, &members, None)?;
+    let _node = Process::start("control", addrs[0], &s3, &control_url)?;
+    let _ingest = Process::start("ingest", addrs[1], &s3, &control_url)?;
     let http = Client::builder().timeout(Duration::from_secs(5)).build()?;
     let ingress = format!("http://{}", addrs[1]);
-    let control = control_plane::Client::new(http.clone(), vec![control_url], INTERNAL.to_owned());
+    let control =
+        control_plane::Client::new(http.clone(), vec![control_url.clone()], INTERNAL.to_owned());
     let schema = serde_json::to_value(Schema::new(vec![Field::new("v", DataType::Int64, false)]))?;
     for name in ["staged", "folded"] {
         let mut cfg = serde_json::json!({"shards":1,"parallelism":1,"raw":null,"compute":{
@@ -474,7 +464,7 @@ async fn regrouped_window_inputs_preserve_staged_frames_and_per_batch_sql() -> R
                 .json()
                 .await?;
             if name == "staged" && i == 0 {
-                // A worker wrote the first checkpoint and disappeared before its Raft acknowledgement.
+                // A worker wrote the first checkpoint and disappeared before its control acknowledgement.
                 let Reply::Work(work) = control
                     .write(Command::Claim {
                         lane: Lane::Compute,
@@ -508,7 +498,7 @@ async fn regrouped_window_inputs_preserve_staged_frames_and_per_batch_sql() -> R
             .await?
             .error_for_status()?;
     }
-    let _worker = Process::start("compute", addrs[2], &s3, &members, None)?;
+    let _worker = Process::start("compute", addrs[2], &s3, &control_url)?;
     for (name, result) in [("folded", 12), ("staged", 15)] {
         let key = eventually("window output after lease regrouping", || async {
             Ok(objects(&store, &format!("sink/results/{name}/"))

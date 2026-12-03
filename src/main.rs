@@ -10,12 +10,8 @@ mod ssrf;
 mod storage;
 mod worker;
 
-#[cfg(feature = "raft")]
-use std::collections::BTreeMap;
 use std::env;
 use std::net::SocketAddr;
-#[cfg(feature = "raft")]
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -70,26 +66,6 @@ async fn main() -> Result<()> {
         .parse()?;
     let listener = TcpListener::bind(bind).await?;
     let local = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    #[cfg(feature = "raft")]
-    let (urls, id, members) = {
-        let id = env::var("RUSTFLUX_RAFT_ID")
-            .unwrap_or_else(|_| "1".into())
-            .parse::<u64>()?;
-        ensure!(id > 0, "Raft node IDs must be positive");
-        let members = raft_members(id, &local)?;
-        ensure!(
-            uses_control
-                || env::var_os("RUSTFLUX_CONTROL_URLS").is_some()
-                || env::var_os("RUSTFLUX_RAFT_MEMBERS").is_some(),
-            "data-plane roles require RUSTFLUX_CONTROL_URLS or RUSTFLUX_RAFT_MEMBERS"
-        );
-        let urls = match env::var("RUSTFLUX_CONTROL_URLS") {
-            Ok(urls) => urls.split(',').map(endpoint).collect::<Result<Vec<_>>>()?,
-            Err(_) => members.values().cloned().collect(),
-        };
-        (urls, id, members)
-    };
-    #[cfg(not(feature = "raft"))]
     let urls = match env::var("RUSTFLUX_CONTROL_URLS") {
         Ok(urls) => urls.split(',').map(endpoint).collect::<Result<Vec<_>>>()?,
         Err(_) if uses_control => vec![local.clone()],
@@ -107,50 +83,16 @@ async fn main() -> Result<()> {
         .build()?;
     let sink_http = ssrf::sink_client()?;
     let mut blocked_urls = urls.clone();
-    #[cfg(not(feature = "raft"))]
     blocked_urls.push(local.clone());
-    #[cfg(feature = "raft")]
-    blocked_urls.extend(members.values().cloned());
     let blocked_authorities = std::sync::Arc::new(ssrf::authorities(&blocked_urls));
     let mut client = Client::new(http.clone(), urls, internal.clone());
     let store = storage::from_env()?;
     let restore_mode = env::var("RUSTFLUX_RESTORE_MODE").as_deref() == Ok("1");
-    if env::var("RUSTFLUX_STORAGE").as_deref() == Ok("memory") {
-        #[cfg(feature = "raft")]
-        ensure!(
-            role == Role::All && members.len() == 1,
-            "memory mode requires single-node all role"
-        );
-        #[cfg(not(feature = "raft"))]
-        bail!("the PostgreSQL backend requires persistent S3-compatible object storage");
-    }
     let runtime = compute::runtime()?;
 
     let mut router = Router::new().route("/healthz", get(|| async { StatusCode::NO_CONTENT }));
     let mut control = None;
     if uses_control {
-        #[cfg(feature = "raft")]
-        let node = {
-            ensure!(
-                members.contains_key(&id),
-                "local ID is absent from Raft membership"
-            );
-            let path = PathBuf::from(
-                env::var("RUSTFLUX_RAFT_DB").unwrap_or_else(|_| ".rustflux/control.redb".into()),
-            );
-            if let Some(parent) = path.parent().filter(|path| !path.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)?;
-            }
-            let node = Control::open(&path, id, internal.clone(), http.clone()).await?;
-            client.use_local(members[&id].clone(), node.clone());
-            if env::var("RUSTFLUX_RAFT_BOOTSTRAP").as_deref() == Ok("1")
-                || (role == Role::All && env::var("RUSTFLUX_RAFT_MEMBERS").is_err())
-            {
-                node.bootstrap(members).await?;
-            }
-            node
-        };
-        #[cfg(not(feature = "raft"))]
         let node = {
             let url = env::var("RUSTFLUX_POSTGRES_URL")
                 .context("control requires RUSTFLUX_POSTGRES_URL")?;
@@ -174,7 +116,6 @@ async fn main() -> Result<()> {
                     api::authorize,
                 )),
         );
-        #[cfg(not(feature = "raft"))]
         {
             let probe = node.clone();
             router = router.route(
@@ -304,22 +245,6 @@ async fn main() -> Result<()> {
             let _ = drain.send(true);
         })
         .into_future();
-    #[cfg(feature = "raft")]
-    let result = if let Some(node) = &control {
-        tokio::select! {
-            result = server => result,
-            failure = node.wait_for_failure() => {
-                let _ = stop.send(true);
-                if let Err(error) = node.close().await {
-                    tracing::warn!(%error, "could not flush terminated Raft node");
-                }
-                return Err(failure.context("local Raft node stopped"));
-            }
-        }
-    } else {
-        server.await
-    };
-    #[cfg(not(feature = "raft"))]
     let result = server.await;
     let _ = stop.send(true);
     if let Some(writer) = batcher {
@@ -327,10 +252,6 @@ async fn main() -> Result<()> {
     }
     while let Some(job) = jobs.join_next().await {
         job?;
-    }
-    #[cfg(feature = "raft")]
-    if let Some(control) = control {
-        control.close().await?;
     }
     Ok(result?)
 }
@@ -360,28 +281,6 @@ fn endpoint(raw: &str) -> Result<String> {
         "invalid control endpoint"
     );
     Ok(url.as_str().trim_end_matches('/').to_owned())
-}
-
-#[cfg(feature = "raft")]
-fn raft_members(id: u64, local: &str) -> Result<BTreeMap<u64, String>> {
-    let Ok(raw) = env::var("RUSTFLUX_RAFT_MEMBERS") else {
-        return Ok(BTreeMap::from([(id, local.to_owned())]));
-    };
-    let mut members = BTreeMap::new();
-    for pair in raw.split(',') {
-        let (node, url) = pair
-            .split_once('=')
-            .context("Raft membership must use id=url pairs")?;
-        let node: u64 = node.trim().parse()?;
-        let url = endpoint(url)?;
-        ensure!(
-            node > 0
-                && !members.values().any(|candidate| candidate == &url)
-                && members.insert(node, url).is_none(),
-            "duplicate or invalid Raft member"
-        );
-    }
-    Ok(members)
 }
 
 async fn shutdown() {

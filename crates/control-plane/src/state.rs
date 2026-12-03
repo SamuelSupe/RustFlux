@@ -5,7 +5,6 @@ mod expiry;
 mod leases;
 mod lifecycle;
 mod objects;
-#[cfg(not(feature = "raft"))]
 pub(crate) mod pg_rows;
 mod recovery;
 mod restore;
@@ -1006,12 +1005,6 @@ impl Catalog {
         };
         self.gc_after = keys.last().cloned();
         keys
-    }
-
-    #[cfg(feature = "raft")]
-    pub(crate) fn has_gc(&self, now: u64) -> bool {
-        let now = now.max(self.clock);
-        self.garbage.iter().any(|key| !self.object_pinned(key)) || self.expirations.due(now)
     }
 }
 

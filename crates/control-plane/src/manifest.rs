@@ -134,7 +134,7 @@ impl<'a> PlanTable<'a> {
 }
 
 impl Manifest {
-    /// Portable S3 format. The Raft snapshot codec has its own plan dictionary.
+    /// Portable S3 format with a manifest-local plan dictionary.
     pub fn encode(&self) -> anyhow::Result<Vec<u8>> {
         if self.version == 1 {
             return Ok(serde_json::to_vec(self)?);

@@ -11,10 +11,9 @@ use super::*;
 
 struct Engine {
     s3: S3,
-    disks: tempfile::TempDir,
     nodes: [SocketAddr; 4],
     ingress: String,
-    members: String,
+    control_urls: String,
     http: Client,
     pools: AtomicU8,
 }
@@ -32,24 +31,19 @@ impl Engine {
         ];
         Ok(Arc::new(Self {
             s3: S3::from_env()?,
-            disks: tempfile::tempdir()?,
             nodes,
             ingress: format!("http://{}", nodes[1]),
-            members: format!("1=http://{}", nodes[0]),
+            control_urls: format!("http://{}", nodes[0]),
             http: Client::builder().timeout(Duration::from_secs(5)).build()?,
             pools: AtomicU8::new(0),
         }))
     }
 
-    fn start(&self, role: &str, port: usize, disk: Option<&str>, restore: bool) -> Result<Process> {
-        let disk = disk.map(|name| self.disks.path().join(name));
-        let mut command = Process::command(
-            role,
-            self.nodes[port],
-            &self.s3,
-            &self.members,
-            disk.as_deref().map(|path| (1, path)),
-        );
+    fn start(&self, role: &str, port: usize, restore: bool) -> Result<Process> {
+        let mut command = Process::command(role, self.nodes[port], &self.s3, &self.control_urls);
+        if restore && role == "control" {
+            command.env("RUSTFLUX_POSTGRES_URL", self.s3.pg.url(true));
+        }
         command
             .env("RUSTFLUX_WORKER_SLOTS", "1")
             .env("RUSTFLUX_INGEST_URL", &self.ingress)
@@ -71,8 +65,7 @@ impl Engine {
                             if demand.parse::<u64>()? == 0 {
                                 drop(running[index].take());
                             } else if running[index].is_none() {
-                                running[index] =
-                                    Some(engine.start(lane, index + 2, None, false)?);
+                                running[index] = Some(engine.start(lane, index + 2, false)?);
                             }
                         }
                     }
@@ -157,8 +150,8 @@ impl Engine {
 async fn zero_worker_job_wakes_on_input_and_wall_window_after_s3_only_restore() -> Result<()> {
     let engine = Engine::new()?;
     let store = engine.s3.operator()?;
-    let control = engine.start("control", 0, Some("original.redb"), false)?;
-    let ingest = engine.start("ingest", 1, None, false)?;
+    let control = engine.start("control", 0, false)?;
+    let ingest = engine.start("ingest", 1, false)?;
     let scaler = engine.scaler();
     let h2 = Client::builder()
         .http2_prior_knowledge()
@@ -225,11 +218,11 @@ async fn zero_worker_job_wakes_on_input_and_wall_window_after_s3_only_restore() 
 
     drop(ingest);
     drop(control);
-    let _control = engine.start("control", 0, Some("fresh.redb"), true)?;
-    let _ingest = engine.start("ingest", 1, None, true)?;
+    let _control = engine.start("control", 0, true)?;
+    let _ingest = engine.start("ingest", 1, true)?;
     let restore_url = format!("{}/v1/streams/sleep/restore", engine.ingress);
     let restored = eventually(
-        "import the RustFS manifest into a fresh Raft database",
+        "import the RustFS manifest into a fresh PostgreSQL database",
         || async {
             engine
                 .http
@@ -287,8 +280,8 @@ async fn zero_worker_job_wakes_on_input_and_wall_window_after_s3_only_restore() 
 async fn event_watermark_joins_distinct_shards_and_http_inbox_deduplicates() -> Result<()> {
     let engine = Engine::new()?;
     let store = engine.s3.operator()?;
-    let _control = engine.start("control", 0, Some("event.redb"), false)?;
-    let ingress = engine.start("ingest", 1, None, false)?;
+    let _control = engine.start("control", 0, false)?;
+    let ingress = engine.start("ingest", 1, false)?;
     let scaler = engine.scaler();
     let schema = serde_json::to_value(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -392,7 +385,7 @@ async fn event_watermark_joins_distinct_shards_and_http_inbox_deduplicates() -> 
         json!({"id":7,"total":18})
     );
     drop(ingress);
-    let _ingress = engine.start("ingest", 1, None, false)?;
+    let _ingress = engine.start("ingest", 1, false)?;
     let key = control_plane::window_id("join", 0, "00000000000000001000-1");
     let replay = || {
         engine
@@ -429,8 +422,8 @@ async fn oversized_manifest_import_resumes_and_preserves_window_outputs() -> Res
     const WINDOWS: usize = 96;
     let engine = Engine::new()?;
     let store = engine.s3.operator()?;
-    let control = engine.start("control", 0, Some("original.redb"), false)?;
-    let ingress = engine.start("ingest", 1, None, false)?;
+    let control = engine.start("control", 0, false)?;
+    let ingress = engine.start("ingest", 1, false)?;
     let scaler = engine.scaler();
     let schema = serde_json::to_value(
         Schema::new(vec![Field::new("value", DataType::Int64, false)])
@@ -491,8 +484,8 @@ async fn oversized_manifest_import_resumes_and_preserves_window_outputs() -> Res
     drop(ingress);
     drop(control);
     store.write(&key, bytes.clone()).await?;
-    let control = engine.start("control", 0, Some("fresh.redb"), true)?;
-    let _ingest = engine.start("ingest", 1, None, true)?;
+    let control = engine.start("control", 0, true)?;
+    let _ingest = engine.start("ingest", 1, true)?;
     let client = control_plane::Client::new(
         engine.http.clone(),
         vec![format!("http://{}", engine.nodes[0])],
@@ -526,7 +519,7 @@ async fn oversized_manifest_import_resumes_and_preserves_window_outputs() -> Res
         Reply::Unit(Err(Problem::Conflict))
     ));
     drop(control);
-    let _control = engine.start("control", 0, Some("fresh.redb"), true)?;
+    let _control = engine.start("control", 0, true)?;
     eventually("resume staged restore after restarting the fresh node", || async {
         Ok(matches!(client.write(begin()).await?, Reply::RestoreOffset(Ok(offset)) if offset == first_chunk_end as u64).then_some(()))
     }).await?;
@@ -593,8 +586,8 @@ async fn oversized_manifest_import_resumes_and_preserves_window_outputs() -> Res
 async fn watermark_stall_enforces_stream_window_budgets_after_wal_drains() -> Result<()> {
     let engine = Engine::new()?;
     let store = engine.s3.operator()?;
-    let _control = engine.start("control", 0, Some("quota.redb"), false)?;
-    let _ingest = engine.start("ingest", 1, None, false)?;
+    let _control = engine.start("control", 0, false)?;
+    let _ingest = engine.start("ingest", 1, false)?;
     let scaler = engine.scaler();
     let schema = serde_json::to_value(Schema::new(vec![Field::new(
         "value",

@@ -103,35 +103,11 @@ async fn stalled_stream_commit_keeps_other_stream_writable() -> Result<()> {
         .map(ReservePort::local_addr)
         .collect::<std::io::Result<Vec<_>>>()?;
     drop(ports);
-    let members = format!("1=http://{},2=http://{}", addrs[0], addrs[1]);
-    let _first = Process::start(
-        "control",
-        addrs[0],
-        &s3,
-        &members,
-        Some((1, Path::new("primary"))),
-    )?;
-    let _second = Process::start(
-        "control",
-        addrs[1],
-        &s3,
-        &members,
-        Some((2, Path::new("second"))),
-    )?;
-    let _ingest1 = Process::start(
-        "ingest",
-        addrs[2],
-        &s3,
-        &format!("1=http://{}", addrs[0]),
-        None,
-    )?;
-    let _ingest2 = Process::start(
-        "ingest",
-        addrs[3],
-        &s3,
-        &format!("1=http://{}", addrs[1]),
-        None,
-    )?;
+    let control_urls = format!("http://{},http://{}", addrs[0], addrs[1]);
+    let _first = Process::start("control", addrs[0], &s3, &control_urls)?;
+    let _second = Process::start("control", addrs[1], &s3, &control_urls)?;
+    let _ingest1 = Process::start("ingest", addrs[2], &s3, &format!("http://{}", addrs[0]))?;
+    let _ingest2 = Process::start("ingest", addrs[3], &s3, &format!("http://{}", addrs[1]))?;
     let http = Client::builder()
         .http2_prior_knowledge()
         .timeout(Duration::from_secs(10))
@@ -568,5 +544,63 @@ async fn group_receipt_overflow_keeps_newer_replies_and_wal_references() -> Resu
             .await?,
         ResponseBody::Write(Reply::Unit(Err(Problem::Conflict)))
     ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL and an S3-compatible test bucket"]
+async fn conflicting_object_retires_pending_epoch_and_publishes_next() -> Result<()> {
+    use control_plane::{
+        Command as Cmd, Control, Manifest, Reply, Request, ResponseBody, manifest_key,
+    };
+    use sha2::{Digest, Sha256};
+
+    let s3 = S3::from_env()?;
+    let store = s3.operator()?;
+    let control = Control::open_postgres(&s3.pg.url(false)).await?;
+    let pipeline = serde_json::from_value(serde_json::json!({
+        "shards":1, "parallelism":1,
+        "compute":{"sink":{"type":"object","prefix":"results"},"schema":{"fields":[]}, "sql":"SELECT 1 AS v"}
+    }))?;
+    let reply = control
+        .request(Request::Write(Cmd::Configure {
+            stream: "logs".into(),
+            now: None,
+            check_pending_routes: true,
+            pipeline: Box::new(pipeline),
+        }))
+        .await?;
+    assert!(matches!(reply, ResponseBody::Write(Reply::Pipeline(view)) if view.is_ok()));
+    control.checkpoint_barrier().await?;
+    let first = control
+        .pending_manifest("logs")
+        .await?
+        .context("no pending checkpoint")?;
+    let bad = manifest_key("logs", first.epoch);
+    store.write(&bad, vec![b'x'; first.encode()?.len()]).await?;
+
+    let addr = ReservePort::bind("127.0.0.1:0")?.local_addr()?;
+    let _publisher = Process::start("control", addr, &s3, &format!("http://{addr}"))?;
+    let cut = eventually(
+        "publish a replacement and remove the conflicting object",
+        || async {
+            let ResponseBody::Status(state) =
+                control.request(Request::Status("logs".into())).await?
+            else {
+                anyhow::bail!("unexpected status response");
+            };
+            Ok(if store.exists(&bad).await? {
+                None
+            } else {
+                state
+                    .and_then(|s| s.checkpoint)
+                    .filter(|c| c.epoch > first.epoch)
+            })
+        },
+    )
+    .await?;
+    let bytes = store.read(&cut.object).await?.to_vec();
+    assert_eq!(cut.sha256, <[u8; 32]>::from(Sha256::digest(&bytes)));
+    assert_eq!(Manifest::decode(&bytes)?.epoch, cut.epoch);
     Ok(())
 }

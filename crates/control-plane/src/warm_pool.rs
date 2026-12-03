@@ -40,7 +40,6 @@ impl WarmPool {
         *wakes = wakes.saturating_add(count);
     }
 
-    #[cfg(not(feature = "raft"))]
     pub(crate) fn pending_wakes(self) -> BTreeMap<u64, u64> {
         self.wakes
     }

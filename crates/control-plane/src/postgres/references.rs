@@ -80,7 +80,7 @@ pub(super) async fn refresh(tx: &Transaction<'_>, owners: Option<&[String]>) -> 
 }
 
 pub(super) async fn orphans(tx: &Transaction<'_>, objects: Vec<String>) -> Result<Vec<String>> {
-    // Apply the same managed-prefix and generated-name checks as the Raft state machine.
+    // Apply the same managed-prefix and generated-name checks as the catalog.
     let mut eligible = Catalog::default().checkpoint_orphans(objects);
     eligible.retain(|key| !key.contains('\0'));
     Ok(tx.query(

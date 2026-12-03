@@ -3,23 +3,13 @@ mod model;
 mod rates;
 mod snapshot_codec;
 mod state;
-#[cfg(feature = "raft")]
-mod store;
-#[cfg(feature = "raft")]
-mod transport;
 mod warm_pool;
 
 pub use manifest::*;
 pub use model::*;
 pub use state::{checkpoint_key, compute_id, outbox_key, window_id};
 
-#[cfg(feature = "raft")]
-mod raft;
-#[cfg(feature = "raft")]
-pub use raft::{Config, Control};
-#[cfg(not(feature = "raft"))]
 mod postgres;
-#[cfg(not(feature = "raft"))]
 pub use postgres::Control;
 
 use std::sync::{
@@ -38,8 +28,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::{sync::watch, time};
-
-const LEADER_HEADER: &str = "x-rustflux-leader";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Request {
@@ -106,13 +94,7 @@ async fn request(State(control): State<Control>, Json(req): Json<Request>) -> Re
         Ok(reply) => Json(reply).into_response(),
         Err(err) => {
             tracing::debug!(%err, "control request unavailable");
-            let mut response = StatusCode::SERVICE_UNAVAILABLE.into_response();
-            if let Some(leader) = control.leader_url()
-                && let Ok(value) = header::HeaderValue::from_str(&leader)
-            {
-                response.headers_mut().insert(LEADER_HEADER, value);
-            }
-            response
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
         }
     }
 }
@@ -156,37 +138,21 @@ impl Client {
     pub async fn request(&self, request: Request) -> Result<ResponseBody> {
         let count = self.inner.urls.len();
         let start = self.inner.preferred.load(Ordering::Relaxed) % count;
-        let mut tried = vec![false; count];
-        let mut next = Some(start);
         let mut last = anyhow!("no control endpoint available");
-        while let Some(index) = next {
-            tried[index] = true;
+        for offset in 0..count {
+            let index = (start + offset) % count;
             match self.send(&self.inner.urls[index], &request).await {
                 Ok(response) => {
                     self.inner.preferred.store(index, Ordering::Relaxed);
                     return Ok(response);
                 }
-                Err((err, hint)) => {
-                    last = err;
-                    next = hint
-                        .and_then(|leader| self.inner.urls.iter().position(|url| url == &leader))
-                        .filter(|&leader_idx| !tried[leader_idx])
-                        .or_else(|| {
-                            (1..count)
-                                .map(|offset| (start + offset) % count)
-                                .find(|&candidate| !tried[candidate])
-                        });
-                }
+                Err(err) => last = err,
             }
         }
         Err(last.context("control service unavailable"))
     }
 
-    async fn send(
-        &self,
-        base: &str,
-        request: &Request,
-    ) -> std::result::Result<ResponseBody, (anyhow::Error, Option<String>)> {
+    async fn send(&self, base: &str, request: &Request) -> Result<ResponseBody> {
         let timeout = if matches!(request, Request::Write(Command::FinishRestore { .. })) {
             Duration::from_secs(60)
         } else {
@@ -195,11 +161,7 @@ impl Client {
         if let Some((url, control)) = &self.inner.local
             && base == url
         {
-            return match tokio::time::timeout(timeout, control.request(request.clone())).await {
-                Ok(Ok(response)) => Ok(response),
-                Ok(Err(err)) => Err((err, control.leader_url())),
-                Err(err) => Err((err.into(), control.leader_url())),
-            };
+            return tokio::time::timeout(timeout, control.request(request.clone())).await?;
         }
         let response = self
             .inner
@@ -209,17 +171,9 @@ impl Client {
             .timeout(timeout)
             .json(request)
             .send()
-            .await
-            .map_err(|err| (err.into(), None))?;
-        let hint = response
-            .headers()
-            .get(LEADER_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let response = response
-            .error_for_status()
-            .map_err(|err| (err.into(), hint.clone()))?;
-        response.json().await.map_err(|err| (err.into(), hint))
+            .await?
+            .error_for_status()?;
+        Ok(response.json().await?)
     }
 
     pub async fn write(&self, command: Command) -> Result<Reply> {

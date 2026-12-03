@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::AtomicUsize;
 
 /// Keep accepted bytes across worker restarts. Hold the second response so the
-/// first delivery is externally visible before Raft confirms the prefix.
+/// first delivery is externally visible before control confirms the prefix.
 #[derive(Default)]
 struct Receiver {
     outputs: Mutex<BTreeMap<String, Bytes>>,
@@ -48,7 +48,6 @@ async fn receive(
 async fn killed_worker_replays_unconfirmed_prefix_and_only_advances_to_first_failure() -> Result<()>
 {
     let storage = S3::from_env()?;
-    let disk = tempfile::tempdir()?;
     let reserved = (0..6)
         .map(|_| ReservePort::bind("127.0.0.1:0"))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -57,26 +56,17 @@ async fn killed_worker_replays_unconfirmed_prefix_and_only_advances_to_first_fai
         .map(ReservePort::local_addr)
         .collect::<std::io::Result<Vec<_>>>()?;
     drop(reserved);
-    let members = addrs[..3]
+    let control_urls = addrs[..3]
         .iter()
-        .enumerate()
-        .map(|(i, a)| format!("{}=http://{a}", i + 1))
+        .map(|a| format!("http://{a}"))
         .collect::<Vec<_>>()
         .join(",");
     let _cluster = (0..3)
-        .map(|i| {
-            Process::start(
-                "control",
-                addrs[i],
-                &storage,
-                &members,
-                Some((i + 1, &disk.path().join(format!("{i}.redb")))),
-            )
-        })
+        .map(|i| Process::start("control", addrs[i], &storage, &control_urls))
         .collect::<Result<Vec<_>>>()?;
-    let _ingest = Process::start("ingest", addrs[3], &storage, &members, None)?;
-    let _raw = Process::start("raw", addrs[4], &storage, &members, None)?;
-    let start_compute = || Process::start("compute", addrs[5], &storage, &members, None);
+    let _ingest = Process::start("ingest", addrs[3], &storage, &control_urls)?;
+    let _raw = Process::start("raw", addrs[4], &storage, &control_urls)?;
+    let start_compute = || Process::start("compute", addrs[5], &storage, &control_urls);
     let ingress = format!("http://{}", addrs[3]);
     let http = Client::builder().timeout(Duration::from_secs(8)).build()?;
     let h2 = Client::builder()

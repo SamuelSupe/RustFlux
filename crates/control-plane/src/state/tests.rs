@@ -1872,7 +1872,7 @@ fn full_stream_preserves_receipts_across_concurrent_admission_and_expiry() -> an
         Ok(Admission::Duplicate(receipt)) if receipt.seq_start == 2
     ));
 
-    // Previously committed Raft entries must produce the same receipts on replay.
+    // Commands encoded before the receipt quota retain their original commit semantics.
     catalog.prepare("wal/legacy".into(), deadline).unwrap();
     let legacy = serde_json::from_value(serde_json::json!({
         "Commit": {"object":"wal/legacy", "parts":[part("legacy")], "now":deadline,

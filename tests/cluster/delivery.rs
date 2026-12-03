@@ -10,7 +10,6 @@ use super::*;
 async fn reroutes_retired_sinks_preserving_receipts_and_output_bytes() -> Result<()> {
     let storage = S3::from_env()?;
     let store = storage.operator()?;
-    let disk = tempfile::tempdir()?;
     let reserved = (0..6)
         .map(|_| ReservePort::bind("127.0.0.1:0"))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -20,25 +19,16 @@ async fn reroutes_retired_sinks_preserving_receipts_and_output_bytes() -> Result
         .collect::<std::io::Result<Vec<_>>>()?;
     drop(reserved);
     let nodes = &addrs[..3];
-    let members = nodes
+    let control_urls = nodes
         .iter()
-        .enumerate()
-        .map(|(i, addr)| format!("{}=http://{addr}", i + 1))
+        .map(|addr| format!("http://{addr}"))
         .collect::<Vec<_>>()
         .join(",");
-    let start = |i: usize| {
-        Process::start(
-            "control",
-            nodes[i],
-            &storage,
-            &members,
-            Some((i + 1, &disk.path().join(format!("{i}.redb")))),
-        )
-    };
+    let start = |i: usize| Process::start("control", nodes[i], &storage, &control_urls);
     let mut cluster = [Some(start(0)?), Some(start(1)?), Some(start(2)?)];
-    let _ingest = Process::start("ingest", addrs[3], &storage, &members, None)?;
-    let _raw = Process::start("raw", addrs[4], &storage, &members, None)?;
-    let _compute = Process::start("compute", addrs[5], &storage, &members, None)?;
+    let _ingest = Process::start("ingest", addrs[3], &storage, &control_urls)?;
+    let _raw = Process::start("raw", addrs[4], &storage, &control_urls)?;
+    let _compute = Process::start("compute", addrs[5], &storage, &control_urls)?;
     let ingress = format!("http://{}", addrs[3]);
     let http = Client::builder().timeout(Duration::from_secs(6)).build()?;
     let h2 = Client::builder()

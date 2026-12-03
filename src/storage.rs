@@ -8,7 +8,7 @@ use tokio::time::timeout;
 
 pub fn from_env() -> Result<Operator> {
     if env::var("RUSTFLUX_STORAGE").as_deref() == Ok("memory") {
-        return Ok(Operator::new(services::Memory::default())?.finish());
+        anyhow::bail!("the PostgreSQL backend requires persistent S3-compatible object storage");
     }
 
     let bucket = env::var("RUSTFLUX_S3_BUCKET").context("RUSTFLUX_S3_BUCKET is required")?;

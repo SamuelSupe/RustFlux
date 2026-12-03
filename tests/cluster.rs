@@ -13,14 +13,6 @@ mod recovery;
 #[path = "cluster/serverless.rs"]
 mod serverless;
 
-#[cfg(feature = "raft")]
-#[path = "cluster/snapshot.rs"]
-mod snapshot;
-
-#[cfg(feature = "raft")]
-#[path = "cluster/snapshot_transfer.rs"]
-mod snapshot_transfer;
-
 #[path = "cluster/budget.rs"]
 mod budget;
 
@@ -29,7 +21,6 @@ mod stateful;
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, TcpListener as ReservePort};
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     Arc, Mutex,
@@ -58,12 +49,10 @@ const INTERNAL: &str = "rustflux-qa-internal-token";
 const ADMIN: &str = "rustflux-qa-admin-token";
 const INGEST: &str = "rustflux-qa-ingest-token";
 
-#[cfg(not(feature = "raft"))]
 #[path = "cluster/pg_database.rs"]
 mod pg_database;
 
 struct S3 {
-    #[cfg(not(feature = "raft"))]
     pg: pg_database::Databases,
     endpoint: String,
     bucket: String,
@@ -76,7 +65,6 @@ impl S3 {
     fn from_env() -> Result<Self> {
         Ok(Self {
             endpoint: std::env::var("RUSTFLUX_TEST_S3_ENDPOINT")?,
-            #[cfg(not(feature = "raft"))]
             pg: pg_database::Databases::new()?,
             bucket: std::env::var("RUSTFLUX_TEST_S3_BUCKET")?,
             root: format!("cluster-qa-{}", Uuid::now_v7()),
@@ -102,32 +90,18 @@ impl S3 {
 struct Process(Child);
 
 impl Process {
-    fn start(
-        role: &str,
-        bind: SocketAddr,
-        s3: &S3,
-        members: &str,
-        control: Option<(usize, &Path)>,
-    ) -> Result<Self> {
-        Ok(Self(
-            Self::command(role, bind, s3, members, control).spawn()?,
-        ))
+    fn start(role: &str, bind: SocketAddr, s3: &S3, control_urls: &str) -> Result<Self> {
+        Ok(Self(Self::command(role, bind, s3, control_urls).spawn()?))
     }
 
-    fn command(
-        role: &str,
-        bind: SocketAddr,
-        s3: &S3,
-        members: &str,
-        control: Option<(usize, &Path)>,
-    ) -> Command {
+    fn command(role: &str, bind: SocketAddr, s3: &S3, control_urls: &str) -> Command {
         let binary = std::env::var_os("RUSTFLUX_TEST_BINARY")
             .unwrap_or_else(|| env!("CARGO_BIN_EXE_rustflux").into());
         let mut command = Command::new(binary);
         command
             .arg(role)
             .env("RUSTFLUX_BIND", bind.to_string())
-            .env("RUSTFLUX_RAFT_MEMBERS", members)
+            .env("RUSTFLUX_CONTROL_URLS", control_urls)
             .env("RUSTFLUX_INTERNAL_TOKEN", INTERNAL)
             .env("RUSTFLUX_ADMIN_TOKEN", ADMIN)
             .env("RUSTFLUX_TOKEN", INGEST)
@@ -139,39 +113,16 @@ impl Process {
             .env("AWS_ACCESS_KEY_ID", &s3.access)
             .env("AWS_SECRET_ACCESS_KEY", &s3.secret)
             .env_remove("AWS_SESSION_TOKEN")
-            .env_remove("RUSTFLUX_CONTROL_URLS")
             .env_remove("RUSTFLUX_METRICS_TOKEN")
-            .env_remove("RUSTFLUX_RAFT_BOOTSTRAP")
             .env_remove("RUSTFLUX_AWS_SPOT_NOTICE")
             .env_remove("RUSTFLUX_INGEST_URL")
             .env("RUST_LOG", "rustflux=error")
             .env("RUSTFLUX_WORKER_SLOTS", "2")
             .env("TOKIO_WORKER_THREADS", "2")
             .stdout(Stdio::null());
-        #[cfg(not(feature = "raft"))]
-        {
-            let urls = members
-                .split(',')
-                .filter_map(|member| member.split_once('=').map(|(_, url)| url))
-                .collect::<Vec<_>>()
-                .join(",");
-            command.env("RUSTFLUX_CONTROL_URLS", urls);
-            if let Some((_, path)) = control {
-                command.env(
-                    "RUSTFLUX_POSTGRES_URL",
-                    s3.pg
-                        .url(path.file_name().is_some_and(|name| name == "fresh.redb")),
-                );
-            }
-        }
-        #[cfg(feature = "raft")]
-        if let Some((id, path)) = control {
-            command
-                .env("RUSTFLUX_RAFT_ID", id.to_string())
-                .env("RUSTFLUX_RAFT_DB", path);
-            if id == 1 {
-                command.env("RUSTFLUX_RAFT_BOOTSTRAP", "1");
-            }
+        command.env_remove("RUSTFLUX_POSTGRES_URL");
+        if role == "control" {
+            command.env("RUSTFLUX_POSTGRES_URL", s3.pg.url(false));
         }
         command
     }
@@ -295,10 +246,16 @@ async fn leader(client: &Client, addresses: &[SocketAddr]) -> Result<(usize, Str
         if let Ok(response) = response
             && response.status().is_success()
         {
-            return Ok((i, response.text().await?));
+            let metrics = response.text().await?;
+            if metrics
+                .lines()
+                .any(|line| line == "rustflux_maintenance_leader 1")
+            {
+                return Ok((i, metrics));
+            }
         }
     }
-    anyhow::bail!("no Raft leader")
+    anyhow::bail!("no maintenance leader")
 }
 
 async fn objects(op: &Operator, prefix: &str) -> Result<Vec<String>> {
@@ -317,7 +274,6 @@ async fn objects(op: &Operator, prefix: &str) -> Result<Vec<String>> {
 async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<()> {
     let s3 = S3::from_env()?;
     let op = s3.operator()?;
-    let disks = tempfile::tempdir()?;
     let ports = (0..7)
         .map(|_| ReservePort::bind("127.0.0.1:0"))
         .collect::<std::io::Result<Vec<_>>>()?;
@@ -327,30 +283,21 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
         .collect::<std::io::Result<Vec<_>>>()?;
     drop(ports);
     let control_addrs = &addrs[..3];
-    let members = control_addrs
+    let control_urls = control_addrs
         .iter()
-        .enumerate()
-        .map(|(i, addr)| format!("{}=http://{addr}", i + 1))
+        .map(|addr| format!("http://{addr}"))
         .collect::<Vec<_>>()
         .join(",");
-    let start_control = |i: usize| {
-        Process::start(
-            "control",
-            addrs[i],
-            &s3,
-            &members,
-            Some((i + 1, &disks.path().join(format!("{i}.redb")))),
-        )
-    };
+    let start_control = |i: usize| Process::start("control", addrs[i], &s3, &control_urls);
     let mut cluster = vec![
         Some(start_control(0)?),
         Some(start_control(1)?),
         Some(start_control(2)?),
     ];
-    let _ingest = Process::start("ingest", addrs[3], &s3, &members, None)?;
-    let _ingest_other = Process::start("ingest", addrs[6], &s3, &members, None)?;
-    let _raw = Process::start("raw", addrs[4], &s3, &members, None)?;
-    let compute = Process::start("compute", addrs[5], &s3, &members, None)?;
+    let _ingest = Process::start("ingest", addrs[3], &s3, &control_urls)?;
+    let _ingest_other = Process::start("ingest", addrs[6], &s3, &control_urls)?;
+    let _raw = Process::start("raw", addrs[4], &s3, &control_urls)?;
+    let compute = Process::start("compute", addrs[5], &s3, &control_urls)?;
     let ingress = format!("http://{}", addrs[3]);
     let ingress_other = format!("http://{}", addrs[6]);
     let sink = Arc::new(RawSink::default());
@@ -374,7 +321,7 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
         .timeout(Duration::from_secs(10))
         .http2_prior_knowledge()
         .build()?;
-    let first_leader = eventually("Raft election", || async {
+    let first_leader = eventually("maintenance leader election", || async {
         Ok(Some(leader(&http, control_addrs).await?.0))
     })
     .await?;
@@ -497,7 +444,7 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
     let due = staged.next_fire_ts.context("window has no timer")?;
     assert!(control_plane::now_ms() < due);
     drop(cluster[first_leader].take());
-    let new_leader = eventually("quorum elects a replacement", || async {
+    let new_leader = eventually("another control replica acquires the maintenance lock", || async {
         Ok(Some(leader(&http, control_addrs).await?.0))
     })
     .await?;
@@ -517,7 +464,7 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
     )
     .await?;
     assert!(objects(&op, "sink/windows/logs/").await?.is_empty());
-    let compute = Process::start("compute", addrs[5], &s3, &members, None)?;
+    let compute = Process::start("compute", addrs[5], &s3, &control_urls)?;
     let result_key = eventually("timer output after worker restart", || async {
         Ok(objects(&op, "sink/windows/logs/").await?.pop())
     })
@@ -699,7 +646,7 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
     let recovery_deadline = tokio::time::Instant::now() + Duration::from_secs(9);
     drop(compute);
     replay_sink.hold_response.store(false, Ordering::Relaxed);
-    let _compute = Process::start("compute", addrs[5], &s3, &members, None)?;
+    let _compute = Process::start("compute", addrs[5], &s3, &control_urls)?;
     tokio::time::timeout_at(
         recovery_deadline,
         eventually("replacement confirms the same HTTP result", || async {
@@ -727,7 +674,7 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
         .then_some(()))
     })
     .await?;
-    eventually("Raft acknowledges drained-object deletion", || async {
+    eventually("control acknowledges drained-object deletion", || async {
         let reply = client
             .write(control_plane::Command::Collect { now: 0 })
             .await?;
@@ -771,7 +718,7 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
         *node = Some(start_control(i)?);
     }
     eventually(
-        "Raft state survives restart of the entire control group",
+        "control state survives restart of the entire control group",
         || async {
             let state = status(&http, &ingress, "logs").await?;
             Ok((state.high_watermark == 3 && state.raw_cursor == 3).then_some(()))

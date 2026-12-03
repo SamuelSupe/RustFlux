@@ -1,6 +1,6 @@
 # RustFlux
 
-RustFlux 接收 HTTP 批量数据，将 WAL 写入 S3 兼容对象存储。原始投递和 DataFusion SQL 计算分别消费同一份 WAL。此分支默认使用 PostgreSQL 提交控制元数据，接入、控制服务与 Worker 均可无本地数据卷运行。[OpenRaft 对照构建](docs/raft.md) 可单独部署。
+RustFlux 接收 HTTP 批量数据，将 WAL 写入 S3 兼容对象存储。原始投递和 DataFusion SQL 计算分别消费同一份 WAL。控制元数据由 PostgreSQL 持久化，接入、控制服务与 Worker 均可无本地数据卷运行。
 
 ## 在 OrbStack 中运行
 
@@ -76,6 +76,14 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS rustflux_stream_receipts_idx
 CREATE INDEX CONCURRENTLY IF NOT EXISTS rustflux_stream_operations_idx
     ON rustflux_catalog_v1 (owner) WHERE kind = 1 AND field NOT LIKE 'd:%';
 ```
+
+### 从旧 OpenRaft 部署切换
+
+旧版源码保留在 Git 标签 `archive/openraft-final`。已有部署通过各作业的最终休眠清单导入全新 PostgreSQL 数据库。旧节点的本地数据库和 Raft 快照仅供旧版恢复。清单保留流与窗口的恢复状态。速率采样、历史扩缩容代号等运行指标在新控制面重新开始统计。
+
+1. 暂停外部写入和配置变更，保持旧控制面及 Worker 运行。为需要迁移的作业启用 `idle_suspend_ms`，等待内部转发和双路积压排空。对每个流确认状态为 `suspended`、两路游标等于高水位、WAL 积压为零，且发布清单的 epoch 与休眠 epoch 相同。记录各流的 epoch、SHA-256、游标及尚未到期的幂等回执。
+2. 停止旧部署，保留旧控制数据及 RustFS 前缀的一致备份。使用旧 Kubernetes 示例的部署须先停用自动伸缩，将旧 StatefulSet 和数据面缩至零，保留 PVC，并用新版 Service 替换旧的同名 headless Service。保持生产流量关闭，在相同对象命名空间使用空 PG 数据库启动新版 control 和 ingest，设置 `RUSTFLUX_RESTORE_MODE=1`。按流向先恢复目标流，再恢复源流。逐流向 `POST /v1/streams/{id}/restore` 提交对应的 `epoch` 与 `sha256`。导入中断可用原参数重试。
+3. 核对所有流的高水位、双路游标、watermark、窗口状态和保留的回执，再以正常模式启动服务、恢复生产流量。新旧控制面必须互斥使用同一前缀。切换前的备份只覆盖旧切点，新版接收写入后直接回到旧切点会漏掉这些写入。
 
 ## 接口和一致性
 
@@ -194,7 +202,7 @@ Worker 接管时用 PostgreSQL 中最新已确认的游标、WAL 引用和 S3 �
 
 生产部署分别运行 `control`、`ingest`、`raw` 和 `compute`。只有控制服务和本地整合模式 `all` 读取 `RUSTFLUX_POSTGRES_URL`。其他进程使用 `RUSTFLUX_CONTROL_URLS` 访问控制服务，多个地址以逗号分隔。每个控制副本都可以处理业务请求。定时器、Manifest 发布和垃圾回收通过专用 PG 会话锁选出一个执行者。
 
-使用 `kubectl apply -k deploy` 部署两个无盘控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。替换示例镜像，并在命名空间预置下列 Secret。
+使用 `kubectl apply -k deploy` 部署两个无盘控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。所有角色应将示例镜像 `rustflux:0.1.0-pg` 替换为已构建的 PG 版本镜像或其摘要，并在命名空间预置下列 Secret。
 
 | Secret | 键 |
 | --- | --- |
@@ -204,7 +212,7 @@ Worker 接管时用 PostgreSQL 中最新已确认的游标、WAL 引用和 S3 �
 | `rustflux-postgres` | `url`，控制面使用的 PostgreSQL 连接配置 |
 | `rustflux-metrics` | `token`，用于单独授权指标抓取 |
 
-可用 [KEDA 示例](deploy/keda.yaml) 驱动两个 Worker Deployment 独立增减副本。Prometheus 逐个抓取控制节点上的 `/_metrics`，使用指标令牌和 `rustflux_cluster="rustflux"` 标签。各控制副本从 PG 主库读取同一套指标，示例用 `max` 合并副本。队列有待处理数据或窗口到期时，`rustflux_worker_demand` 增加。没有可执行工作时，相应 Worker Pool 可缩为零。唤醒时间由抓取周期、KEDA 轮询和 Pod 启动时间共同决定。 [KEDA Prometheus scaler](https://keda.sh/docs/2.21/scalers/prometheus/)
+可用 [KEDA 示例](deploy/keda.yaml) 驱动两个 Worker Deployment 独立增减副本。Prometheus 逐个抓取控制节点上的 `/_metrics`，使用指标令牌和 `rustflux_cluster="rustflux"` 标签。各控制副本从 PG 主库读取业务指标，示例用 `max` 合并副本。本进程持有后台维护会话锁时，`rustflux_maintenance_leader` 为 1，其他副本为 0。队列有待处理数据或窗口到期时，`rustflux_worker_demand` 增加。没有可执行工作时，相应 Worker Pool 可缩为零。唤醒时间由抓取周期、KEDA 轮询和 Pod 启动时间共同决定。 [KEDA Prometheus scaler](https://keda.sh/docs/2.21/scalers/prometheus/)
 
 每个窗口的所有输入持久化后，控制面按截止时间登记定时器。后台维护副本以 100 ms 周期检查到期定时器，提交唤醒后窗口进入可领取状态，计算槽位需求随之增加。同一次唤醒提交中，同一 Stream 的多个到期窗口合并计入 Warm Pool 需求。控制副本接管后从已提交的窗口数据重建定时索引。状态接口通过 `last_window_wake_ts` 返回最近一次窗口唤醒的 Unix 毫秒时间，窗口等待 Worker 时可显示 `waking`。
 
@@ -245,8 +253,6 @@ S3 集成测试使用已创建、可写的测试 Bucket 和独立随机前缀。
 `stalled_stream_commit_keeps_other_stream_writable` 在一个流的 WAL 已上传时阻塞其元数据事务，检查另一个流仍能通过独立控制副本完成写入。释放锁后重放原请求，校验序列和回执。
 
 PG 集成测试使用 `psql` 和 `RUSTFLUX_TEST_PG_URL` 指定的专用测试实例。测试角色需要 CREATEDB 权限，每个用例创建并回收独立数据库。同步复制策略与实际服务一致。本地单库开发可显式设置 `RUSTFLUX_PG_ALLOW_STANDALONE=1`。
-
-OpenRaft 快照与传输故障用例仅在 `--features raft` 的构建中启用。
 
 ```sh
 RUSTFLUX_TEST_PG_URL='postgresql://test@127.0.0.1/postgres?sslmode=disable' \

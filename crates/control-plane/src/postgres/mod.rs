@@ -275,9 +275,6 @@ impl Control {
             .route("/_metrics", get(metrics))
             .with_state(self.clone())
     }
-    pub(super) fn leader_url(&self) -> Option<String> {
-        None
-    }
     pub fn is_leader(&self) -> bool {
         self.maintenance.load(Ordering::Acquire)
     }
@@ -382,11 +379,22 @@ async fn database_time(tx: &Transaction<'_>) -> Result<u64> {
 }
 
 async fn metrics(State(control): State<Control>) -> Response {
-    let result = time::timeout(Duration::from_secs(2),control.read(ReadScope::Metrics, |c,now| {
-        let d=c.demand(now);
-        let mut body=format!("# TYPE rustflux_worker_demand gauge\nrustflux_worker_demand{{lane=\"raw\"}} {}\nrustflux_worker_demand{{lane=\"compute\"}} {}\n# TYPE rustflux_warm_slots gauge\nrustflux_warm_slots {}\n# TYPE rustflux_warm_pool_target gauge\nrustflux_warm_pool_target {}\n",d.raw,d.compute,d.warm_slots,d.warm_target);
-        c.write_window_metrics(&mut body,now); body
-    })).await;
+    let read = control.read(ReadScope::Metrics, |catalog, now| {
+        let demand = catalog.demand(now);
+        let mut body = format!(
+            concat!(
+                "# TYPE rustflux_worker_demand gauge\n",
+                "rustflux_worker_demand{{lane=\"raw\"}} {}\nrustflux_worker_demand{{lane=\"compute\"}} {}\n",
+                "# TYPE rustflux_warm_slots gauge\nrustflux_warm_slots {}\n",
+                "# TYPE rustflux_warm_pool_target gauge\nrustflux_warm_pool_target {}\n",
+                "# TYPE rustflux_maintenance_leader gauge\nrustflux_maintenance_leader {}\n",
+            ),
+            demand.raw, demand.compute, demand.warm_slots, demand.warm_target, u8::from(control.is_leader()),
+        );
+        catalog.write_window_metrics(&mut body, now);
+        body
+    });
+    let result = time::timeout(Duration::from_secs(2), read).await;
     match result {
         Ok(Ok(body)) => {
             ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
