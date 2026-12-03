@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustflux-warm
+spec:
+  selector:
+    matchLabels:
+      app: rustflux-warm
+  template:
+    metadata:
+      labels:
+        app: rustflux-warm
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 75
+      containers:
+        - name: rustflux
+          image: rustflux:0.1.0
+          args: [warm]
+          envFrom:
+            - configMapRef:
+                name: rustflux-network
+            - secretRef:
+                name: rustflux-storage
+            - secretRef:
+                name: rustflux-internal
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: rustflux-warm
+spec:
+  scaleTargetRef:
+    name: rustflux-warm
+  pollingInterval: 2
+  minReplicaCount: 1
+  maxReplicaCount: 16
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Percent
+              value: 25
+              periodSeconds: 60
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc:9090
+        query: 'max(rustflux_warm_pool_target{rustflux_cluster="rustflux"})'
+        threshold: "1"
+        ignoreNullValues: "false"

@@ -1,0 +1,342 @@
+use std::collections::BTreeSet;
+
+use super::{
+    COMPUTE_LEASE_MS, Catalog, JobPhase, LEASE_MS, Lane, Lease, Outcome, Problem, Stream, Target,
+    WakeSource, Work, WorkId, aggregate_object, leases::LeaseTokens,
+};
+
+impl Catalog {
+    pub(crate) fn needs_reconcile(&self, now: u64) -> bool {
+        let now = now.max(self.clock);
+        self.window_timers
+            .first()
+            .is_some_and(|timer| timer.0 <= now)
+            || self
+                .streams
+                .values()
+                .any(|stream| stream.rescale_ready(now) || stream.job_transition(now).is_some())
+    }
+
+    pub(super) fn reconcile(&mut self, now: u64, log_index: u64) {
+        let now = self.record_time(now);
+        self.fire_timers(now, log_index);
+        for stream in self.streams.values_mut() {
+            stream.finish_rescale(now, log_index, &mut self.garbage, &mut self.lease_tokens);
+            if let Some(phase) = stream.job_transition(now)
+                && let Some(job) = &mut stream.job
+            {
+                job.phase = phase;
+            }
+        }
+    }
+
+    pub(super) fn fire_timers(&mut self, now: u64, log_index: u64) {
+        let mut wakes = BTreeSet::new();
+        while self
+            .window_timers
+            .first()
+            .is_some_and(|timer| timer.0 <= now)
+        {
+            let (_, name, shard, key) = self.window_timers.pop_first().expect("due timer");
+            let stream = self.streams.get_mut(&name).expect("timer stream");
+            stream
+                .shards
+                .get_mut(&shard)
+                .expect("timer shard")
+                .windows
+                .get_mut(&key)
+                .expect("timer window")
+                .timer_fired = true;
+            stream.last_window_wake_ts = Some(now);
+            stream.checkpoints.dirty = true;
+            stream.wake_job(WakeSource::Window, now, log_index);
+            wakes.insert(name);
+        }
+        self.warm.wake(wakes.len() as u64, now);
+    }
+
+    pub(super) fn rebuild_timers(&mut self) {
+        self.window_timers.clear();
+        for (name, stream) in &mut self.streams {
+            for (&id, shard) in &mut stream.shards {
+                shard.ready_windows.clear();
+                for (key, window) in &shard.windows {
+                    if window.pending == 0 {
+                        shard.ready_windows.insert(key.clone());
+                        if !window.timer_fired && !window.compute.event_time {
+                            self.window_timers.insert((
+                                window.end_ms,
+                                name.clone(),
+                                id,
+                                key.clone(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn rebuild_backlogs(&mut self) {
+        for stream in self.streams.values_mut() {
+            for shard in stream.shards.values_mut() {
+                shard.raw.backlog = Default::default();
+                shard.compute.backlog = Default::default();
+                for (&start, pending) in &shard.batches {
+                    let bytes = pending.data.frame.length;
+                    if pending.raw.is_some() {
+                        shard.raw.backlog.insert(start, bytes);
+                    }
+                    if pending.compute.is_some() {
+                        shard.compute.backlog.insert(start, bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn can_claim(&self, lane: Lane, token: &str, now: u64) -> bool {
+        let now = now.max(self.clock);
+        self.existing_lease(lane, token, now).is_some() || self.candidate(lane, now).is_some()
+    }
+
+    fn candidate(&self, lane: Lane, now: u64) -> Option<(&str, u16, Target)> {
+        let mut best: Option<(&str, u16, Target)> = None;
+        let mut best_stream_claim = u64::MAX;
+        let mut best_shard_attempt = u64::MAX;
+        for (name, stream) in &self.streams {
+            if !stream.job_accepts_claims()
+                || lane == Lane::Compute && stream.rescaling_from.is_some()
+            {
+                continue;
+            }
+            let stream_claim = stream.last_claim[lane.index()];
+            if stream_claim > best_stream_claim {
+                continue;
+            }
+            let active = stream
+                .shards
+                .values()
+                .filter(|shard| shard.progress(lane).leased(now))
+                .count();
+            if active >= usize::from(stream.config.pipeline.parallelism) {
+                continue;
+            }
+            let mut stream_best: Option<(u16, Target, u64)> = None;
+            for (&id, shard) in &stream.shards {
+                let progress = shard.progress(lane);
+                if progress.leased(now) || progress.retry_at > now {
+                    continue;
+                }
+                if stream_best
+                    .as_ref()
+                    .is_some_and(|(_, _, attempt)| progress.last_attempt >= *attempt)
+                {
+                    continue;
+                }
+                if let Some(target) = shard.next(lane) {
+                    stream_best = Some((id, target, progress.last_attempt));
+                }
+            }
+            if let Some((id, target, attempt)) = stream_best
+                && (stream_claim < best_stream_claim
+                    || (stream_claim == best_stream_claim && attempt < best_shard_attempt))
+            {
+                best_stream_claim = stream_claim;
+                best_shard_attempt = attempt;
+                best = Some((name.as_str(), id, target));
+            }
+        }
+        best
+    }
+
+    pub(super) fn claim(
+        &mut self,
+        lane: Lane,
+        token: String,
+        now: u64,
+        id_at_grant: u64,
+        renewable: bool,
+        batch: bool,
+    ) -> Option<Work> {
+        let now = self.record_time(now);
+        if lane == Lane::Compute {
+            self.fire_timers(now, id_at_grant);
+        }
+        if let Some((stream, id, shard, lease)) = self.existing_lease(lane, &token, now) {
+            return shard.work(stream, id, lane, lease);
+        }
+        let (name, id, target) = self.candidate(lane, now)?;
+        let name = name.to_owned();
+        let stream = self.streams.get_mut(&name)?;
+        let id_at_grant = stream.epoch(id_at_grant);
+        let shard = stream.shards.get_mut(&id)?;
+        let lease = Lease {
+            id: id_at_grant,
+            token,
+            until: now
+                + if renewable {
+                    COMPUTE_LEASE_MS
+                } else {
+                    LEASE_MS
+                },
+            renewable,
+            checkpoint_object: shard
+                .checkpoint_window(lane, &target)
+                .map(|window| aggregate_object(&name, id, window, id_at_grant)),
+            max_state_bytes: stream.config.pipeline.max_state_bytes,
+            following: if batch {
+                shard.batch_suffix(lane, &target)
+            } else {
+                Vec::new()
+            },
+            target,
+        };
+        let mut work = shard.work(&name, id, lane, &lease)?;
+        if lane == Lane::Compute {
+            let mut fresh = true;
+            match &lease.target {
+                Target::Batch(seq) => {
+                    if let Some(batch) = shard.batches.get_mut(seq) {
+                        fresh &= !std::mem::replace(&mut batch.leased, true);
+                    }
+                }
+                Target::Window(key) => {
+                    if let Some(window) = shard.windows.get_mut(key) {
+                        fresh &= !std::mem::replace(&mut window.leased, true);
+                    }
+                }
+            }
+            for seq in &lease.following {
+                if let Some(batch) = shard.batches.get_mut(seq) {
+                    fresh &= !std::mem::replace(&mut batch.leased, true);
+                }
+            }
+            work.fresh = fresh;
+        }
+        let progress = shard.progress_mut(lane);
+        if let Some(previous) = progress.lease.take() {
+            self.lease_tokens.remove(lane, &previous);
+            self.garbage.extend(previous.checkpoint_object);
+        }
+        self.lease_tokens.insert(lane, &name, id, &lease);
+        progress.lease = Some(lease);
+        progress.last_attempt = now;
+        stream.last_claim[lane.index()] = now;
+        if let Some(job) = &mut stream.job
+            && matches!(job.phase, JobPhase::Waking)
+        {
+            job.phase = JobPhase::Active;
+        }
+        Some(work)
+    }
+
+    pub(super) fn renew(&mut self, work: WorkId, now: u64) -> Outcome<()> {
+        let now = self.record_time(now);
+        let lease = self
+            .streams
+            .get_mut(&work.stream)
+            .and_then(|stream| stream.shards.get_mut(&work.shard))
+            .and_then(|shard| shard.progress_mut(work.lane).lease.as_mut())
+            .filter(|lease| lease.renewable && lease.id == work.lease_id && lease.until > now)
+            .ok_or(Problem::Expired)?;
+        lease.until = now + COMPUTE_LEASE_MS;
+        Ok(())
+    }
+}
+
+impl Stream {
+    fn active_compute(&self, now: u64) -> usize {
+        self.shards
+            .values()
+            .filter(|shard| shard.compute.leased(now))
+            .count()
+    }
+
+    pub(super) fn schedule_rescale(
+        &mut self,
+        desired: u16,
+        now: u64,
+        log_index: u64,
+        garbage: &mut BTreeSet<String>,
+        lease_tokens: &mut LeaseTokens,
+    ) {
+        let active = self
+            .rescaling_from
+            .unwrap_or(self.config.pipeline.parallelism);
+        self.config.pipeline.parallelism = desired;
+        self.rescaling_from = (active != desired).then_some(active);
+        self.finish_rescale(now, log_index, garbage, lease_tokens);
+    }
+
+    fn rescale_ready(&self, now: u64) -> bool {
+        self.rescaling_from.is_some()
+            && !self.shards.values().any(|shard| shard.compute.leased(now))
+    }
+
+    fn finish_rescale(
+        &mut self,
+        now: u64,
+        log_index: u64,
+        garbage: &mut BTreeSet<String>,
+        lease_tokens: &mut LeaseTokens,
+    ) {
+        if !self.rescale_ready(now) {
+            return;
+        }
+        for shard in self.shards.values_mut() {
+            // Any lease still recorded at the barrier has expired.
+            if let Some(expired) = shard.compute.lease.take() {
+                lease_tokens.remove(Lane::Compute, &expired);
+                garbage.extend(expired.checkpoint_object);
+            }
+        }
+        self.rescaling_from = None;
+        self.rescale_epoch = self.epoch(log_index);
+    }
+
+    pub(super) fn demand(&self, lane: Lane, now: u64) -> usize {
+        if self
+            .job
+            .as_ref()
+            .is_some_and(|job| matches!(job.phase, JobPhase::Suspended { .. }))
+        {
+            return 0;
+        }
+        let limit = usize::from(self.config.pipeline.parallelism);
+        let ready = self.shards.values().filter_map(|shard| shard.next(lane));
+        let demand = if !self.config.pipeline.autoscale {
+            ready.take(limit).count()
+        } else {
+            self.autoscale_demand(lane, now, limit, ready)
+        };
+        let demand = demand.max(self.keep_idle_slot(lane, now));
+        if lane == Lane::Compute && self.rescaling_from.is_some() {
+            return demand.max(self.active_compute(now));
+        }
+        demand
+    }
+
+    fn autoscale_demand(
+        &self,
+        lane: Lane,
+        now: u64,
+        limit: usize,
+        ready: impl Iterator<Item = Target>,
+    ) -> usize {
+        let (shards, windows) = ready.fold((0, 0), |(shards, windows), target| {
+            (
+                shards + 1,
+                windows + usize::from(matches!(target, Target::Window(_))),
+            )
+        });
+        let backlog = self
+            .shards
+            .values()
+            .map(|shard| shard.progress(lane).backlog.bytes)
+            .fold(0u64, u64::saturating_add);
+        self.rates
+            .target(lane, now, backlog, shards.min(limit))
+            .max(windows.min(limit))
+    }
+}

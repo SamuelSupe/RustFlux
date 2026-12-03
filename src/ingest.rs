@@ -1,0 +1,695 @@
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use arrow_schema::SchemaRef;
+use axum::{
+    Json,
+    body::to_bytes,
+    extract::{Path, Request, State},
+    http::{StatusCode, header},
+    response::IntoResponse,
+};
+use bytes::Bytes;
+use control_plane::{
+    Admission, Client, Command, Part, PipelineView, Problem, Receipt, RelayOrigin, Reply,
+    Request as ControlRequest, ResponseBody, Sink, WAL_OBJECTS, relay_key,
+};
+use opendal::Operator;
+use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout};
+use uuid::Uuid;
+use wal_format::{ARROW, BatchHeader, Frame, MAX_PAYLOAD_BYTES, NDJSON, PROTOBUF, Writer};
+
+use crate::api::{Api, ApiError, ApiResult, RelayRoute, check_stream, optional_header};
+use crate::{payload, storage};
+
+const GROUP_BYTES: usize = 8 * 1024 * 1024;
+const GROUP_WAIT: Duration = Duration::from_millis(200);
+const GROUP_IDLE: Duration = Duration::from_millis(20);
+const HOT_SHARD_REQUESTS: usize = 16;
+const GROUP_REQUESTS: usize = 64;
+const UPLOADS: usize = 4;
+const DEFAULT_INGEST_CONCURRENCY: usize = 256;
+const PIPELINE_CACHE_TTL: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+pub struct Ingest {
+    tx: mpsc::Sender<Queued>,
+    bodies: Arc<Semaphore>,
+    queue_kib: Arc<Semaphore>,
+    round_robin: Arc<AtomicU64>,
+    cache: Arc<RwLock<IngestCache>>,
+}
+
+#[derive(Default)]
+struct IngestCache {
+    pipelines: HashMap<String, CachedPipeline>,
+}
+
+#[derive(Clone)]
+struct CachedPipeline {
+    config: PipelineView,
+    compute_schema: Option<SchemaRef>,
+    named_schemas: HashMap<String, SchemaRef>,
+    routed_schema: Option<SchemaRef>,
+    fetched_at: Instant,
+}
+
+impl CachedPipeline {
+    fn build(config: PipelineView, routed: Option<&serde_json::Value>) -> Result<Self> {
+        let mut compute_schema = None;
+        let mut named_schemas = HashMap::new();
+        if let Some(compute) = &config.pipeline.compute {
+            compute_schema = Some(payload::schema(&compute.schema)?);
+            for (name, schema) in &compute.inputs {
+                named_schemas.insert(name.clone(), payload::schema(schema)?);
+            }
+        }
+        let routed_schema = routed.map(payload::schema).transpose()?;
+        Ok(Self {
+            config,
+            compute_schema,
+            named_schemas,
+            routed_schema,
+            fetched_at: Instant::now(),
+        })
+    }
+
+    fn schema_for(&self, source: Option<&str>) -> ApiResult<Option<SchemaRef>> {
+        if self.config.pipeline.compute.is_some() {
+            match source {
+                Some(name) => self
+                    .named_schemas
+                    .get(name)
+                    .cloned()
+                    .map(Some)
+                    .ok_or_else(|| ApiError::invalid("unknown input source")),
+                None => Ok(self.compute_schema.clone()),
+            }
+        } else {
+            Ok(self.routed_schema.clone())
+        }
+    }
+}
+
+pub struct Batcher {
+    rx: mpsc::Receiver<Queued>,
+    control: Client,
+    store: Operator,
+}
+
+struct Queued {
+    body: Bytes,
+    payload_sha256: [u8; 32],
+    part: Part,
+    reply: oneshot::Sender<Result<Receipt, Problem>>,
+    _capacity: OwnedSemaphorePermit,
+}
+
+impl Ingest {
+    pub fn channel(control: Client, store: Operator) -> (Self, Batcher) {
+        let concurrency = std::env::var("RUSTFLUX_INGEST_CONCURRENCY")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&n| (1..=2048).contains(&n))
+            .unwrap_or(DEFAULT_INGEST_CONCURRENCY);
+        let (tx, rx) = mpsc::channel(concurrency.max(128));
+        let round_robin = u64::from_le_bytes(
+            Uuid::now_v7().as_bytes()[8..]
+                .try_into()
+                .expect("UUID tail"),
+        );
+        (
+            Self {
+                tx,
+                bodies: Arc::new(Semaphore::new(concurrency)),
+                queue_kib: Arc::new(Semaphore::new(64 * 1024)),
+                round_robin: Arc::new(AtomicU64::new(round_robin)),
+                cache: Arc::new(RwLock::new(IngestCache::default())),
+            },
+            Batcher { rx, control, store },
+        )
+    }
+
+    pub fn invalidate_stream(&self, stream: &str) {
+        let mut cache = self.cache.write().expect("ingest cache write lock");
+        cache.pipelines.remove(stream);
+    }
+
+    fn cached_pipeline(&self, stream: &str) -> Option<CachedPipeline> {
+        let cache = self.cache.read().expect("ingest cache read lock");
+        cache
+            .pipelines
+            .get(stream)
+            .filter(|entry| entry.fetched_at.elapsed() < PIPELINE_CACHE_TTL)
+            .cloned()
+    }
+
+    fn update_pipeline(
+        &self,
+        stream: &str,
+        config: PipelineView,
+        routed: Option<&serde_json::Value>,
+    ) -> Result<CachedPipeline> {
+        {
+            let mut cache = self.cache.write().expect("ingest cache write lock");
+            if let Some(existing) = cache.pipelines.get_mut(stream)
+                && existing.config.revision == config.revision
+                && existing.config.pipeline == config.pipeline
+                && existing.routed_schema.is_some() == routed.is_some()
+            {
+                existing.fetched_at = Instant::now();
+                return Ok(existing.clone());
+            }
+        }
+        let parsed = CachedPipeline::build(config, routed)?;
+        let mut cache = self.cache.write().expect("ingest cache write lock");
+        cache.pipelines.insert(stream.to_owned(), parsed.clone());
+        Ok(parsed)
+    }
+}
+
+pub async fn handle(
+    State(api): State<Api>,
+    Path(stream): Path<String>,
+    request: Request,
+) -> ApiResult<impl IntoResponse> {
+    check_stream(&stream)?;
+    let ingest = api
+        .ingest
+        .ok_or_else(|| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "ingest unavailable"))?;
+    let request_slot = ingest
+        .bodies
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::busy())?;
+    let headers = request.headers();
+    let relay = request
+        .extensions()
+        .get::<RelayRoute>()
+        .map(|_| relay_origin(headers))
+        .transpose()?;
+    let kind = optional_header(headers, "content-type")?
+        .map(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|kind| matches!(kind.as_str(), ARROW | NDJSON | PROTOBUF))
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported content type",
+            )
+        })?;
+    let encoding = optional_header(headers, "content-encoding")?
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(encoding.as_str(), "" | "identity" | "zstd" | "lz4") {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported content encoding",
+        ));
+    }
+    let partition = optional_header(headers, "x-partition-key")?;
+    let idem = match &relay {
+        Some(origin) => Some(relay_key(&origin.batch_id)),
+        None => optional_header(headers, "x-idempotency-key")?,
+    };
+    let schema_version = optional_header(headers, "x-schema-version")?;
+    let event_time_ms = optional_header(headers, "x-event-time-ms")?
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .map_err(|_| ApiError::invalid("invalid X-Event-Time-Ms"))
+        })
+        .transpose()?;
+    let source = optional_header(headers, "x-input-source")?.filter(|name| name != "input");
+    if headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|len| len.parse::<usize>().ok())
+        .is_some_and(|len| len > MAX_PAYLOAD_BYTES)
+    {
+        return Err(too_large());
+    }
+    let body = timeout(
+        Duration::from_secs(15),
+        to_bytes(request.into_body(), MAX_PAYLOAD_BYTES),
+    )
+    .await
+    .map_err(|_| ApiError::new(StatusCode::REQUEST_TIMEOUT, "request body timed out"))?
+    .map_err(|err| {
+        use std::error::Error;
+        if err
+            .source()
+            .is_some_and(|source| source.is::<http_body_util::LengthLimitError>())
+        {
+            too_large()
+        } else {
+            ApiError::invalid("could not read request body")
+        }
+    })?;
+    let queue = ingest.queue_kib.clone();
+    let media = kind.clone();
+    let partition_key = partition.clone();
+    let schema_label = schema_version.clone();
+    let input_source = source.clone();
+    let (body, payload_sha256, digest, capacity, request_slot) =
+        tokio::task::spawn_blocking(move || {
+            let body = match payload::decompress(&body, &encoding)
+                .map_err(|err| ApiError::invalid(err.to_string()))?
+            {
+                Some(decoded) => Bytes::from(decoded),
+                None => body,
+            };
+            if body.len() > MAX_PAYLOAD_BYTES {
+                return Err(too_large());
+            }
+            let capacity = queue
+                .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
+                .map_err(|_| ApiError::busy())?;
+            let payload_sha256: [u8; 32] = Sha256::digest(&body).into();
+            let mut hash = Sha256::new();
+            if let Some(time) = event_time_ms {
+                hash.update(b"rustflux-event-time-v1\0");
+                hash.update(time.to_le_bytes());
+            }
+            if let Some(source) = input_source {
+                hash.update(b"rustflux-input-source-v1\0");
+                hash.update((source.len() as u64).to_le_bytes());
+                hash.update(source);
+            }
+            for value in [
+                Some(media.as_str()),
+                partition_key.as_deref(),
+                schema_label.as_deref(),
+            ] {
+                let value = value.unwrap_or_default();
+                hash.update((value.len() as u64).to_le_bytes());
+                hash.update(value);
+            }
+            hash.update(&body);
+            Ok::<_, ApiError>((
+                body,
+                payload_sha256,
+                hash.finalize().into(),
+                capacity,
+                request_slot,
+            ))
+        })
+        .await
+        .map_err(|err| ApiError::unavailable(err.into()))??;
+
+    let mut capacity = Some(capacity);
+    let mut request_slot = Some(request_slot);
+    let mut cached_only = idem.is_none();
+    for attempt in 0..2 {
+        let (entry, from_cache) =
+            if cached_only && let Some(cached) = ingest.cached_pipeline(&stream) {
+                (cached, true)
+            } else {
+                let entry = match api
+                    .control
+                    .request(ControlRequest::Admit {
+                        stream: stream.clone(),
+                        key: idem.clone(),
+                        digest,
+                    })
+                    .await
+                    .map_err(ApiError::unavailable)?
+                {
+                    ResponseBody::Admit(result) => match result? {
+                        Admission::Duplicate(receipt) => {
+                            return Ok((StatusCode::ACCEPTED, Json(receipt)));
+                        }
+                        Admission::Pipeline(config) => ingest
+                            .update_pipeline(&stream, *config, None)
+                            .map_err(ApiError::unavailable)?,
+                        Admission::Routed { config, schema } => ingest
+                            .update_pipeline(&stream, *config, Some(&schema))
+                            .map_err(ApiError::unavailable)?,
+                    },
+                    _ => {
+                        return Err(ApiError::unavailable(anyhow!(
+                            "unexpected admission response"
+                        )));
+                    }
+                };
+                (entry, false)
+            };
+        let config = &entry.config;
+        let compute = config.pipeline.compute.as_ref();
+        if compute.is_some_and(|compute| compute.event_time) && event_time_ms.is_none() {
+            return Err(ApiError::invalid(
+                "event-time pipelines require X-Event-Time-Ms",
+            ));
+        }
+        let routes = config
+            .pipeline
+            .raw
+            .as_ref()
+            .and_then(Sink::stream_input)
+            .is_some();
+        if routes && partition.is_none() {
+            return Err(ApiError::invalid("stream routes require X-Partition-Key"));
+        }
+        if partition.is_none()
+            && config.pipeline.shards > 1
+            && compute.is_some_and(|compute| !compute.global_window && !compute.inputs.is_empty())
+        {
+            return Err(ApiError::invalid(
+                "multi-input pipelines require X-Partition-Key",
+            ));
+        }
+        if compute.is_none() && source.is_some() {
+            return Err(ApiError::invalid("unknown input source"));
+        }
+        let shard_key = partition.as_ref().map_or_else(
+            || ingest.round_robin.fetch_add(1, Ordering::Relaxed),
+            |key| {
+                u64::from_le_bytes(
+                    Sha256::digest(key.as_bytes())[..8]
+                        .try_into()
+                        .expect("hash prefix"),
+                )
+            },
+        );
+        let shard = (shard_key % u64::from(config.pipeline.shards)) as u16;
+        let schema = entry.schema_for(source.as_deref())?;
+        let held_capacity = match capacity.take() {
+            Some(permit) => permit,
+            None => ingest
+                .queue_kib
+                .clone()
+                .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
+                .map_err(|_| ApiError::busy())?,
+        };
+        let held_slot = request_slot.take();
+        let (records, held_capacity, held_slot) = {
+            let body = body.clone();
+            let kind = kind.clone();
+            // Canceled HTTP requests must retain the admission slots until decoding completes.
+            tokio::task::spawn_blocking(move || {
+                payload::count(&body, &kind, schema)
+                    .map(|records| (records, held_capacity, held_slot))
+            })
+            .await
+            .map_err(|err| ApiError::unavailable(err.into()))?
+            .map_err(|err| ApiError::invalid(err.to_string()))?
+        };
+        let part = Part {
+            stream: stream.clone(),
+            revision: config.revision,
+            shard,
+            batch_id: Uuid::now_v7().to_string(),
+            idem: idem.clone(),
+            digest,
+            records,
+            content_type: kind.clone(),
+            schema_version: schema_version.clone(),
+            event_time_ms,
+            source: source.clone(),
+            partition: if routes || relay.is_some() {
+                partition.clone()
+            } else {
+                None
+            },
+            relay: relay.clone(),
+            frame: Frame::default(),
+        };
+        let (reply, response) = oneshot::channel();
+        ingest
+            .tx
+            .try_send(Queued {
+                body: body.clone(),
+                payload_sha256,
+                part,
+                reply,
+                _capacity: held_capacity,
+            })
+            .map_err(|err| {
+                if matches!(err, mpsc::error::TrySendError::Full(_)) {
+                    ApiError::busy()
+                } else {
+                    ApiError::unavailable(anyhow!("batch writer stopped"))
+                }
+            })?;
+        drop(held_slot);
+        match response
+            .await
+            .map_err(|err| ApiError::unavailable(err.into()))?
+        {
+            Ok(receipt) => {
+                return Ok((StatusCode::ACCEPTED, Json(receipt)));
+            }
+            Err(Problem::StalePipeline) if from_cache && attempt == 0 => {
+                ingest.invalidate_stream(&stream);
+                cached_only = false;
+                continue;
+            }
+            Err(problem) => return Err(problem.into()),
+        }
+    }
+    Err(Problem::StalePipeline.into())
+}
+
+fn relay_origin(headers: &axum::http::HeaderMap) -> ApiResult<RelayOrigin> {
+    let required = |name| {
+        optional_header(headers, name)?.ok_or_else(|| ApiError::invalid(format!("missing {name}")))
+    };
+    let stream = required("x-stream-id")?;
+    check_stream(&stream)?;
+    let batch_id = required("x-batch-id")?;
+    Uuid::parse_str(&batch_id).map_err(|_| ApiError::invalid("invalid source batch id"))?;
+    Ok(RelayOrigin {
+        stream,
+        batch_id,
+        shard: required("x-virtual-shard")?
+            .parse()
+            .map_err(|_| ApiError::invalid("invalid source shard"))?,
+        seq_start: required("x-seq-start")?
+            .parse()
+            .map_err(|_| ApiError::invalid("invalid source sequence"))?,
+    })
+}
+
+fn too_large() -> ApiError {
+    ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "request exceeds 16 MiB")
+}
+
+impl Batcher {
+    pub async fn run(mut self) {
+        let mut uploads = JoinSet::new();
+        while let Some(first) = self.rx.recv().await {
+            while uploads.len() >= UPLOADS {
+                join_upload(uploads.join_next().await);
+            }
+            let mut bytes = first.body.len();
+            let mut group = vec![first];
+            let deadline = Instant::now() + GROUP_WAIT;
+            let mut wait_for_full_group = false;
+            while bytes < GROUP_BYTES && group.len() < GROUP_REQUESTS {
+                tokio::select! {
+                    biased;
+                    _ = sleep_until(deadline) => break,
+                    next = self.rx.recv() => {
+                        let Some(next) = next else { break; };
+                        bytes += next.body.len();
+                        group.push(next);
+                    }
+                    _ = tokio::time::sleep(GROUP_IDLE), if !wait_for_full_group => {
+                        let shards = group.iter().map(|q| (q.part.stream.as_str(), q.part.shard));
+                        if !has_hot_shard(shards) {
+                            break;
+                        }
+                        // This group already fills a shard lease; further arrivals cannot undo that.
+                        wait_for_full_group = true;
+                    }
+                }
+            }
+            // Isolate WAL objects per stream so a blocked or quarantined stream
+            // cannot pin WAL objects belonging to healthy streams.
+            let mut by_stream: BTreeMap<String, Vec<Queued>> = BTreeMap::new();
+            for item in group {
+                by_stream
+                    .entry(item.part.stream.clone())
+                    .or_default()
+                    .push(item);
+            }
+            for (_, stream_group) in by_stream {
+                while uploads.len() >= UPLOADS {
+                    join_upload(uploads.join_next().await);
+                }
+                let store = self.store.clone();
+                let control = self.control.clone();
+                uploads.spawn(async move {
+                    flush(stream_group, control, store).await;
+                });
+            }
+            while let Some(joined) = uploads.try_join_next() {
+                join_upload(Some(joined));
+            }
+        }
+        while let Some(joined) = uploads.join_next().await {
+            join_upload(Some(joined));
+        }
+    }
+}
+
+fn has_hot_shard<'a>(mut shards: impl ExactSizeIterator<Item = (&'a str, u16)>) -> bool {
+    if shards.len() < HOT_SHARD_REQUESTS {
+        return false;
+    }
+    let mut counts = HashMap::new();
+    shards.any(|shard| {
+        let count = counts.entry(shard).or_insert(0);
+        *count += 1;
+        *count >= HOT_SHARD_REQUESTS
+    })
+}
+
+fn join_upload(result: Option<Result<(), tokio::task::JoinError>>) {
+    if let Some(Err(error)) = result {
+        tracing::error!(%error, "batch upload task stopped");
+    }
+}
+
+async fn flush(mut group: Vec<Queued>, control: Client, store: Operator) {
+    group.sort_by(|a, b| (a.part.shard, &a.part.stream).cmp(&(b.part.shard, &b.part.stream)));
+    let group = match tokio::task::spawn_blocking(move || pack(group)).await {
+        Ok(Ok(packed)) => packed,
+        Ok(Err(error)) => {
+            tracing::error!(%error, "could not encode WAL");
+            return;
+        }
+        Err(error) => {
+            tracing::error!(%error, "WAL encoder stopped");
+            return;
+        }
+    };
+    let (bytes, parts, senders) = group;
+    let object = format!("{WAL_OBJECTS}{}", Uuid::now_v7());
+    match persist(control, store, object, parts, bytes).await {
+        Ok(outcome) => {
+            for (reply, result) in senders.into_iter().zip(outcome) {
+                let _ = reply.send(result);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "WAL flush could not be confirmed");
+            drop(senders);
+        }
+    }
+}
+
+type Packed = (
+    Vec<u8>,
+    Vec<Part>,
+    Vec<oneshot::Sender<Result<Receipt, Problem>>>,
+);
+
+fn pack(group: Vec<Queued>) -> Result<Packed> {
+    let mut wal = Writer::new();
+    let mut senders = Vec::with_capacity(group.len());
+    let mut parts = Vec::with_capacity(group.len());
+    for request in group {
+        let Queued {
+            body,
+            payload_sha256,
+            mut part,
+            reply,
+            _capacity,
+        } = request;
+        part.frame = wal.push_with_sha256(
+            BatchHeader {
+                stream: part.stream.clone(),
+                batch_id: part.batch_id.clone(),
+                shard: part.shard,
+                records: part.records,
+                created_ms: control_plane::now_ms(),
+                content_type: part.content_type.clone(),
+                schema_version: part.schema_version.clone(),
+                event_time_ms: part.event_time_ms,
+                source: part.source.clone(),
+                partition: part.partition.clone(),
+            },
+            &body,
+            payload_sha256,
+        )?;
+        parts.push(part);
+        senders.push(reply);
+    }
+    Ok((wal.finish()?, parts, senders))
+}
+
+async fn persist(
+    control: Client,
+    store: Operator,
+    object: String,
+    parts: Vec<Part>,
+    bytes: Vec<u8>,
+) -> Result<Vec<control_plane::Outcome<Receipt>>> {
+    match control
+        .write(Command::Prepare {
+            object: object.clone(),
+            now: 0,
+        })
+        .await?
+    {
+        Reply::Unit(Ok(())) => {}
+        reply => anyhow::bail!("could not reserve WAL upload: {reply:?}"),
+    }
+    storage::put_once(&store, &object, bytes, "application/octet-stream")
+        .await
+        .context("WAL PUT failed")?;
+    let count = parts.len();
+    let command = Command::Commit {
+        object,
+        parts,
+        now: 0,
+        limits: Default::default(),
+    };
+    let mut last_error = anyhow!("could not confirm WAL commit");
+    for delay_ms in [0u64, 100, 250, 500] {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        match control.write(command.clone()).await {
+            Ok(Reply::Commit(Ok(receipts))) if receipts.len() == count => return Ok(receipts),
+            Ok(Reply::Commit(Err(Problem::Expired))) => {
+                anyhow::bail!("WAL upload reservation expired before commit");
+            }
+            Ok(reply) => anyhow::bail!("could not confirm WAL commit: {reply:?}"),
+            Err(error) => {
+                tracing::debug!(%error, "retrying WAL commit with same object");
+                last_error = error;
+            }
+        }
+    }
+    Err(last_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quiet_groups_coalesce_by_stream_and_shard() {
+        let mut group: Vec<_> = (0..16u16).map(|shard| ("a", shard)).collect();
+        group.extend(std::iter::repeat_n(("b", 0), 15));
+        assert!(!has_hot_shard(group.iter().copied()));
+        group.push(("b", 0));
+        assert!(has_hot_shard(group.iter().copied()));
+    }
+}

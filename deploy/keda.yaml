@@ -1,0 +1,57 @@
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: rustflux-raw
+spec:
+  scaleTargetRef:
+    name: rustflux-raw
+  pollingInterval: 2
+  cooldownPeriod: 90
+  minReplicaCount: 0
+  maxReplicaCount: 64
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Percent
+              value: 25
+              periodSeconds: 60
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc:9090
+        query: 'max(rustflux_worker_demand{rustflux_cluster="rustflux",lane="raw"})'
+        threshold: "1"
+        activationThreshold: "0"
+        ignoreNullValues: "false"
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: rustflux-compute
+spec:
+  scaleTargetRef:
+    name: rustflux-compute
+  pollingInterval: 2
+  cooldownPeriod: 90
+  minReplicaCount: 0
+  maxReplicaCount: 64
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleDown:
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Percent
+              value: 25
+              periodSeconds: 60
+  triggers:
+    - type: prometheus
+      metadata:
+        serverAddress: http://prometheus.monitoring.svc:9090
+        query: 'max(rustflux_worker_demand{rustflux_cluster="rustflux",lane="compute"})'
+        threshold: "1"
+        activationThreshold: "0"
+        ignoreNullValues: "false"

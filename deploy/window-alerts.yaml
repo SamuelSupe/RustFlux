@@ -1,0 +1,22 @@
+groups:
+  - name: rustflux-window-budget
+    rules:
+      - alert: RustFluxWindowBudgetNearLimit
+        expr: max by (rustflux_cluster, stream) (rustflux_window_budget_utilization) >= 0.8
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "RustFlux stream {{ $labels.stream }} is near its open-window budget"
+      - alert: RustFluxWindowWaitingForWatermark
+        expr: max by (rustflux_cluster, stream) (rustflux_window_watermark_wait_seconds) > 300
+        labels:
+          severity: warning
+        annotations:
+          summary: "RustFlux stream {{ $labels.stream }} has waited over five minutes for its watermark"
+      - alert: RustFluxWindowBudgetRejectingBatches
+        expr: max by (rustflux_cluster, stream) (increase(rustflux_window_budget_rejected_batches_total[5m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "RustFlux stream {{ $labels.stream }} is rejecting batches at the open-window budget"

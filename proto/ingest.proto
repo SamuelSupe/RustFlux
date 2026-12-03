@@ -1,0 +1,7 @@
+syntax = "proto3";
+package rustflux.v1;
+
+// Each entry is one UTF-8 JSON object matching the pipeline's Arrow schema.
+message Batch {
+  repeated bytes records = 1;
+}
