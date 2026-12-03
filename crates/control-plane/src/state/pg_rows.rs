@@ -57,6 +57,73 @@ impl Catalog {
         std::mem::take(&mut self.warm)
     }
 
+    pub(crate) fn pg_observe_clock(&mut self, bytes: &[u8]) -> Result<()> {
+        self.clock = self.clock.max(decode(bytes)?);
+        Ok(())
+    }
+
+    pub(crate) fn pg_include_object(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        let o: ObjectState = decode(bytes)?;
+        if let Some(v) = o.upload {
+            self.uploads.insert(name.to_owned(), v);
+        }
+        if let Some(v) = o.references {
+            self.objects.insert(name.to_owned(), v);
+        }
+        if let Some(v) = o.receipt {
+            self.receipts.insert(name.to_owned(), v);
+        }
+        if o.garbage {
+            self.garbage.insert(name.to_owned());
+        }
+        Ok(())
+    }
+
+    // Delivery follows the sink frozen into the leased batch, even after reconfiguration.
+    // Completing a raw relay also starts the destination receipt's expiry timer.
+    pub(crate) fn pg_completion_dependencies(
+        &self,
+        work: &WorkId,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let shard = self
+            .streams
+            .get(&work.stream)
+            .and_then(|s| s.shards.get(&work.shard));
+        let lease = shard
+            .and_then(|s| s.progress(work.lane).lease.as_ref())
+            .filter(|l| l.id == work.lease_id);
+        let mut objects = BTreeSet::new();
+        let mut destinations = BTreeSet::new();
+        if let (Some(shard), Some(lease)) = (shard, lease)
+            && let Target::Batch(start) = lease.target
+        {
+            for seq in std::iter::once(&start).chain(&lease.following) {
+                if let Some(batch) = shard.batches.get(seq) {
+                    if work.lane == Lane::Raw
+                        && let Some((destination, _)) =
+                            batch.raw.as_ref().and_then(Sink::stream_input)
+                    {
+                        destinations.insert(destination.to_owned());
+                    }
+                    if (work.lane == Lane::Raw && batch.compute.is_none())
+                        || (work.lane == Lane::Compute && batch.raw.is_none())
+                    {
+                        objects.insert(batch.data.object.clone());
+                    }
+                }
+            }
+        }
+        (objects, destinations)
+    }
+
+    pub(crate) fn pg_new_garbage(&self, old: &Rows) -> Vec<String> {
+        self.garbage
+            .iter()
+            .filter(|name| !old.contains_key(&(OBJECT, (*name).clone(), "object".into())))
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn pg_unpack(rows: &Rows) -> Result<Self> {
         let mut c = Self::default();
         let mut plans = BTreeMap::new();
@@ -67,9 +134,7 @@ impl Catalog {
         }
         for ((kind, name, field), bytes) in rows {
             match (*kind, field.as_str()) {
-                (GLOBAL, "clock") | (STREAM | OBJECT, "time") => {
-                    c.clock = c.clock.max(decode(bytes)?)
-                }
+                (GLOBAL, "clock") | (STREAM | OBJECT, "time") => c.pg_observe_clock(bytes)?,
                 (GLOBAL, "gc") => c.gc_after = decode(bytes)?,
                 (GLOBAL, "warm") => c.warm = decode(bytes)?,
                 (GLOBAL, "restore") => {
@@ -83,19 +148,7 @@ impl Catalog {
                         .push(String::from_utf8(bytes.clone())?);
                 }
                 (OBJECT, "object") => {
-                    let o: ObjectState = decode(bytes)?;
-                    if let Some(v) = o.upload {
-                        c.uploads.insert(name.clone(), v);
-                    }
-                    if let Some(v) = o.references {
-                        c.objects.insert(name.clone(), v);
-                    }
-                    if let Some(v) = o.receipt {
-                        c.receipts.insert(name.clone(), v);
-                    }
-                    if o.garbage {
-                        c.garbage.insert(name.clone());
-                    }
+                    c.pg_include_object(name, bytes)?;
                 }
                 (STREAM, field) if field == "plans" || field.starts_with("h:") => {}
                 (STREAM, "0") => {

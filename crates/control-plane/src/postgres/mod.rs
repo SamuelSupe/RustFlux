@@ -1,4 +1,5 @@
 mod pool;
+mod projection;
 mod transaction;
 
 use super::*;
@@ -63,19 +64,8 @@ impl Control {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         self.durability(&tx).await?;
-        let hint = match &command {
-            Command::Claim {
-                lane: Lane::Raw, ..
-            } => Some(("h:raw", Reply::Work(Box::new(None)))),
-            Command::Claim {
-                lane: Lane::Compute,
-                ..
-            } => Some(("h:compute", Reply::Work(Box::new(None)))),
-            Command::Reconcile { .. } => Some(("h:timer", Reply::Unit(Ok(())))),
-            Command::CheckpointBarrier { .. } => Some(("h:checkpoint", Reply::Unit(Ok(())))),
-            _ => None,
-        };
-        if let Some((field, reply)) = hint {
+        let projection = projection::Projection::for_command(&command);
+        if let Some((field, reply)) = projection.as_ref().and_then(|p| p.idle_check()) {
             let possible: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field=$1)", &[&field]).await?.get(0);
             if !possible {
                 tx.commit().await?;
@@ -84,8 +74,14 @@ impl Control {
             }
         }
         transaction::lock(&tx, scope.as_ref()).await?;
-        let mut old = transaction::load(&tx, scope.as_ref()).await?;
-        let mut catalog = Catalog::pg_unpack(&old)?;
+        let projected = projection.is_some();
+        let (mut old, mut catalog) = if let Some(projection) = projection {
+            projection.load(&tx).await?
+        } else {
+            let old = transaction::load(&tx, scope.as_ref()).await?;
+            let catalog = Catalog::pg_unpack(&old)?;
+            (old, catalog)
+        };
         let chunks = match &command {
             Command::FinishRestore { source }
                 if catalog.pg_restore_offset(&source.stream) == Some(source.bytes) =>
@@ -105,7 +101,7 @@ impl Control {
             transaction::restore_chunks(&tx, &mut old, name).await?;
             catalog = Catalog::pg_unpack(&old)?;
         }
-        let now = database_time(&tx).await?.max(catalog.pg_clock());
+        let now = database_time(&tx, projected).await?.max(catalog.pg_clock());
         stamp(&mut command, now);
         let empty = match &command {
             Command::Claim { lane, token, .. } if !catalog.can_claim(*lane, token, now) => {
@@ -132,6 +128,9 @@ impl Control {
         let reply = catalog.apply(command, u64::try_from(epoch)?);
         if scope.is_some() {
             transaction::merge_wakes(&tx, &mut catalog).await?;
+        } else if projected {
+            let garbage = catalog.pg_new_garbage(&old);
+            projection::include_objects(&tx, &garbage, &mut old, &mut catalog).await?;
         } else {
             catalog.enforce_receipt_cap();
         }
@@ -154,7 +153,7 @@ impl Control {
             .read_only(true)
             .start()
             .await?;
-        let now = database_time(&tx).await?;
+        let now = database_time(&tx, false).await?;
         let scope = stream.map(Scope::stream);
         let rows = transaction::load(&tx, scope.as_ref()).await?;
         let catalog = Catalog::pg_unpack(&rows)?;
@@ -177,7 +176,7 @@ impl Control {
             .read_only(true)
             .start()
             .await?;
-        let now = database_time(&tx).await?;
+        let now = database_time(&tx, false).await?;
         let mut rows = transaction::admission(&tx, stream, key).await?;
         let mut catalog = Catalog::pg_unpack(&rows)?;
         if let Some(target) = catalog.route_target(stream) {
@@ -306,18 +305,26 @@ impl Control {
     }
 }
 
-async fn database_time(tx: &Transaction<'_>) -> Result<u64> {
+async fn database_time(tx: &Transaction<'_>, projected: bool) -> Result<u64> {
+    // An unrelated scoped commit may be ahead of wall time after a clock rollback.
     let row = tx
         .query_one(
-            "SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint, NOT pg_is_in_recovery()",
-            &[],
+            "SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint, NOT pg_is_in_recovery(),
+                CASE WHEN $1 THEN (SELECT body FROM rustflux_catalog_v1 WHERE field='time'
+                    AND kind IN (1,2) ORDER BY length(body) DESC, body DESC LIMIT 1) END",
+            &[&projected],
         )
         .await?;
     ensure!(
         row.get::<_, bool>(1),
         "control requires the PostgreSQL primary"
     );
-    Ok(u64::try_from(row.get::<_, i64>(0))?)
+    let floor = row
+        .get::<_, Option<&[u8]>>(2)
+        .map(serde_json::from_slice::<u64>)
+        .transpose()?
+        .unwrap_or(0);
+    Ok(u64::try_from(row.get::<_, i64>(0))?.max(floor))
 }
 
 async fn metrics(State(control): State<Control>) -> Response {

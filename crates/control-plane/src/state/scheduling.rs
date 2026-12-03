@@ -97,7 +97,13 @@ impl Catalog {
 
     pub(crate) fn can_claim(&self, lane: Lane, token: &str, now: u64) -> bool {
         let now = now.max(self.clock);
-        self.existing_lease(lane, token, now).is_some() || self.candidate(lane, now).is_some()
+        (lane == Lane::Compute
+            && self
+                .window_timers
+                .first()
+                .is_some_and(|timer| timer.0 <= now))
+            || self.existing_lease(lane, token, now).is_some()
+            || self.candidate(lane, now).is_some()
     }
 
     fn candidate(&self, lane: Lane, now: u64) -> Option<(&str, u16, Target)> {

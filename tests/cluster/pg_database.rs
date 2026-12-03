@@ -168,3 +168,128 @@ async fn stalled_stream_commit_keeps_other_stream_writable() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() -> Result<()> {
+    use control_plane::{Command as Cmd, Control, Lane, Part, Problem, Reply};
+    let dbs = Databases::new()?;
+    let backend = Control::open_postgres(&dbs.url(false)).await?;
+    let local = "http://local".to_owned();
+    let mut client =
+        control_plane::Client::new(Client::new(), vec![local.clone()], INTERNAL.into());
+    client.use_local(local, backend);
+    let object = "wal/shared".to_owned();
+    let mut parts = Vec::new();
+    for (i, name) in ["left", "right"].into_iter().enumerate() {
+        let pipeline = serde_json::from_value(serde_json::json!({
+            "shards":1,"parallelism":1,"raw":{"type":"object","prefix":"raw"}
+        }))?;
+        let reply = client
+            .write(Cmd::Configure {
+                stream: name.into(),
+                pipeline: Box::new(pipeline),
+                now: None,
+                check_pending_routes: true,
+            })
+            .await?;
+        assert!(matches!(reply, Reply::Pipeline(v) if v.is_ok()));
+        parts.push(Part {
+            stream: name.into(),
+            revision: 1,
+            shard: 0,
+            batch_id: name.into(),
+            idem: Some(name.into()),
+            digest: [0; 32],
+            records: 1,
+            content_type: NDJSON.into(),
+            schema_version: None,
+            source: None,
+            partition: None,
+            event_time_ms: None,
+            relay: None,
+            frame: wal_format::Frame {
+                offset: 8 + i as u64,
+                length: 1,
+                original_len: 1,
+                sha256: [0; 32],
+            },
+        });
+    }
+    let reply = client
+        .write(Cmd::Prepare {
+            object: object.clone(),
+            now: 0,
+        })
+        .await?;
+    assert!(matches!(reply, Reply::Unit(Ok(()))));
+    let commit = Cmd::Commit {
+        object: object.clone(),
+        parts,
+        now: 0,
+        limits: Default::default(),
+    };
+    let Reply::Commit(Ok(receipts)) = client.write(commit.clone()).await? else {
+        anyhow::bail!("group commit failed")
+    };
+    assert_eq!(receipts.len(), 2);
+    for (i, name) in ["left", "right"].into_iter().enumerate() {
+        assert_eq!(receipts[i].as_ref().unwrap().stream_id, name);
+        let claim = Cmd::Claim {
+            lane: Lane::Raw,
+            token: "worker".into(),
+            now: 0,
+            renewable: false,
+            batch: true,
+        };
+        let Reply::Work(first) = client.write(claim.clone()).await? else {
+            anyhow::bail!("expected work")
+        };
+        let work = first.context("missing lease")?;
+        assert_eq!(work.stream, name);
+        let Reply::Work(replay) = client.write(claim).await? else {
+            anyhow::bail!("expected lease replay")
+        };
+        assert_eq!(
+            replay.context("missing lease replay")?.lease_id,
+            work.lease_id
+        );
+        let done = Cmd::Complete {
+            work: (&work).into(),
+            now: 0,
+            success: true,
+            checkpoint: None,
+            state_limit: None,
+            failure: None,
+        };
+        assert!(matches!(
+            client.write(done.clone()).await?,
+            Reply::Unit(Ok(()))
+        ));
+        assert!(matches!(
+            client.write(done).await?,
+            Reply::Unit(Err(Problem::Expired))
+        ));
+        let Reply::Garbage(keys) = client.write(Cmd::Collect { now: 0 }).await? else {
+            anyhow::bail!("expected GC candidates")
+        };
+        if i == 0 {
+            assert!(keys.is_empty());
+        } else {
+            assert_eq!(keys, vec![object.clone()]);
+        }
+    }
+    assert!(matches!(
+        client
+            .write(Cmd::Deleted {
+                objects: vec![object]
+            })
+            .await?,
+        Reply::Unit(Ok(()))
+    ));
+    let Reply::Commit(Ok(replayed)) = client.write(commit).await? else {
+        anyhow::bail!("lost receipt after GC")
+    };
+    assert_eq!(replayed, receipts);
+    Ok(())
+}

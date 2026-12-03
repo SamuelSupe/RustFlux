@@ -896,6 +896,12 @@ fn window_timer_waits_for_all_input_and_recovers_without_a_worker() {
     };
     let mut catalog = restore(&catalog);
     assert!(catalog.needs_reconcile(101));
+    let mut polling = restore(&catalog);
+    assert!(polling.can_claim(Lane::Compute, "poll", 101));
+    let due = polling
+        .claim(Lane::Compute, "poll".into(), 101, 8, false, false)
+        .unwrap();
+    assert!(matches!(due.task, Task::Window { .. }));
     assert_eq!(
         catalog.status("events", 101).unwrap().compute_target_slots,
         0

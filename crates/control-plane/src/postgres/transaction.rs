@@ -77,7 +77,7 @@ pub(super) async fn load(tx: &Transaction<'_>, scope: Option<&Scope>) -> Result<
     Ok(rows(data))
 }
 
-fn rows(data: Vec<Row>) -> Rows {
+pub(super) fn rows(data: Vec<Row>) -> Rows {
     data.into_iter()
         .map(|r| ((r.get(0), r.get(1), r.get(2)), r.get(3)))
         .collect()
