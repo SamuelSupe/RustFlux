@@ -25,6 +25,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+raft = ["control-plane/raft"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
@@ -37,7 +41,7 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 arrow-schema = { version = "59", features = ["serde"] }
-control-plane = { path = "crates/control-plane" }
+control-plane = { path = "crates/control-plane", default-features = false }
 datafusion = { version = "=55.2.0", default-features = false, features = ["sql"] }
 futures = "0.3"
 http-body-util = "0.1"
@@ -51,6 +55,7 @@ wal-format = { path = "crates/wal-format" }
 zstd = "0.13"
 
 [dev-dependencies]
+percent-encoding = "2"
 redb = "3"
 tempfile = "3"
 

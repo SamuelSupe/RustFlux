@@ -35,9 +35,23 @@ async fn reconcile(control: &Control, client: &Client, store: &Operator) {
         Ok(Ok(())) => {}
         result => tracing::debug!(?result, "checkpoint barrier will retry"),
     }
-    stream::iter(control.pending_manifest_streams().await)
+    let names = match control.pending_manifest_streams().await {
+        Ok(names) => names,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read pending manifests");
+            return;
+        }
+    };
+    stream::iter(names)
         .for_each_concurrent(8, |name| async move {
-            if let Some(manifest) = control.pending_manifest(&name).await
+            let manifest = match control.pending_manifest(&name).await {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::warn!(stream = %name, %error, "cannot read pending manifest");
+                    return;
+                }
+            };
+            if let Some(manifest) = manifest
                 && let Err(error) = publish(client, store, manifest).await
             {
                 tracing::warn!(stream = %name, %error, "checkpoint manifest will retry");
@@ -110,7 +124,7 @@ async fn matches_object(
     Ok(bytes == 0 && digest == sha256)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "raft"))]
 mod tests {
     use super::*;
     use control_plane::{Compute, Pipeline, Request, ResponseBody, Sink, default_state_bytes};
@@ -173,14 +187,14 @@ mod tests {
         assert!(matches!(reply, Reply::Pipeline(result) if result.is_ok()));
         let store = Operator::new(opendal::services::Memory::default())?.finish();
         control.checkpoint_barrier().await?;
-        let first = control.pending_manifest("logs").await.unwrap();
+        let first = control.pending_manifest("logs").await?.unwrap();
         let wrong = vec![b'x'; first.encode()?.len()];
         let bad = manifest_key("logs", first.epoch);
         store.write(&bad, wrong).await?;
         publish(&client, &store, first.clone()).await?;
-        assert!(control.pending_manifest("logs").await.is_none());
+        assert!(control.pending_manifest("logs").await?.is_none());
         control.checkpoint_barrier().await?;
-        let next = control.pending_manifest("logs").await.unwrap();
+        let next = control.pending_manifest("logs").await?.unwrap();
         assert!(next.epoch > first.epoch);
         publish(&client, &store, next.clone()).await?;
         let response = client.request(Request::Status("logs".to_owned())).await?;

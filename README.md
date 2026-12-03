@@ -1,12 +1,14 @@
 # RustFlux
 
-RustFlux 接收 HTTP/2 批量数据，在 S3 兼容对象存储中暂存 WAL，并由两个独立消费池推送原始数据和 DataFusion SQL 结果。接入、分发和计算进程使用无盘数据面。三节点部署时，控制面用 OpenRaft 复制元数据，每个节点在自己的 redb 卷上持久化 Raft 日志和快照。
+RustFlux 接收 HTTP 批量数据，将 WAL 写入 S3 兼容对象存储。原始投递和 DataFusion SQL 计算分别消费同一份 WAL。此分支默认使用 PostgreSQL 提交控制元数据，接入、控制服务与 Worker 均可无本地数据卷运行。[OpenRaft 对照构建](docs/raft.md) 可单独部署。
 
 ## 在 OrbStack 中运行
 
-以下命令在 OrbStack Linux 内执行。使用 Rust 1.97.1 和一个已创建的 S3 或 MinIO Bucket。Bucket 必须支持 Range GET、强一致读写和条件 PUT。为不同控制集群分配独立的 S3 根前缀。
+以下命令在 OrbStack Linux 内执行。准备 Rust 1.97.1、一个专用 PostgreSQL 数据库，以及一个支持条件 PUT、强一致读写和 Range GET 的 S3 兼容 Bucket。每套部署独占数据库和对象根前缀。
 
 ```sh
+export RUSTFLUX_POSTGRES_URL='postgresql://rustflux@127.0.0.1/rustflux?sslmode=disable'
+export RUSTFLUX_PG_ALLOW_STANDALONE=1  # 本机单库开发
 export RUSTFLUX_S3_BUCKET=rustflux
 export RUSTFLUX_S3_ROOT=dev
 export RUSTFLUX_S3_ENDPOINT=http://127.0.0.1:9000
@@ -49,6 +51,16 @@ curl --fail-with-body \
 
 结果分别写入 S3 根前缀下的 `sink/raw/logs/` 和 `sink/aggregates/logs/`。本地直连用 h2c 或 HTTP/1.1，公网部署由网关终止 TLS 并对外提供 HTTP/2。
 
+## PostgreSQL 提交与故障切换
+
+每个部署使用独立数据库，运行角色需要在其专用 schema 内创建与更新表、索引和序列。初次启动会在事务内初始化。生产连接使用 `sslmode=require` 和受信任的系统 CA，指向可写主库入口，也可使用 libpq 格式的多主机连接配置。数据库凭据只交给控制服务。后台维护通过会话级 advisory lock 选主，控制面应直连 PG 或使用保留会话的代理。
+
+写入先登记上传意向，接着向对象存储条件 PUT，最后在 PG 事务内分配连续的流内序列并提交 WAL 引用、回执和待消费记录。相同流的写入按提交顺序排列。一个 WAL 内的多个流及中继涉及的源流在同一事务内按固定顺序加锁。数据库序列单独发放租约与检查点的代号，允许跳号。
+
+服务要求 `fsync=on`，每个写事务使用同步提交。生产需在主库配置同步备库、隔离旧主，并由 HA 管理器提升已持久化全部确认事务的副本。同步副本不可用时提交会等待。单库开发开关允许只等待本地主库落盘。数据库的同步复制、选主与备份由部署方提供。每个控制副本最多使用 16 个数据库连接。
+
+批次、窗口、去重回执分行存储，每次只写发生变化的行。回执查询按流和幂等键读取，流内分配和组提交可以与无关流并行。当前领取任务、跨流投递确认、检查点屏障和垃圾回收共用跨流事务，活跃时仍会读取完整控制目录。大型积压下需测量这部分事务持锁时间与内存。对象负载和窗口暂存数据始终保存在 RustFS/S3。
+
 ## 接口和一致性
 
 | 接口 | 契约 |
@@ -63,27 +75,27 @@ curl --fail-with-body \
 | `POST /v1/streams/{id}/watermark` | 用管理令牌提交 `{"event_time_ms":1000}`，单调推进 Stream 的事件时间前沿。 |
 | `POST /v1/streams/{id}/restore` | 在恢复模式下，从指定的最终休眠清单导入作业。请求携带清单的 `epoch` 和 `sha256`。 |
 
-- `202 Accepted` 表示对象 PUT 成功且批次元数据已通过 Raft 提交。流内序列从 1 开始，依据提交顺序分配，`seq_end` 为含尾端的记录序列。使用 `X-Partition-Key` 固定分片，分片内按提交顺序消费。
-- 幂等键由 Raft 按 Stream 保存一小时，重放原回执不会延长有效期。每个 Stream 最多保留 262,144 个幂等键。满额时，新键返回 `429` 并附带 `Retry-After: 1`，已有键仍可重放或返回冲突。回执到期腾出名额后即可写入。未提供幂等键的请求不占用名额。升级已有控制面时，如果可能触及此上限，先暂停写入，待全部 Raft 成员升级后恢复，以确保各节点采用同一准入规则。相同请求可跨进程、跨 leader 重试并取得相同回执。相同键对应不同解压后载荷、媒体类型、分片键或 schema 版本时返回 `409`。`X-Schema-Version` 是转发标签，计算 schema 根据提交时的配置版本决定。
+- `202 Accepted` 表示对象 PUT 成功且批次元数据已通过 控制面 提交。流内序列从 1 开始，依据提交顺序分配，`seq_end` 为含尾端的记录序列。使用 `X-Partition-Key` 固定分片，分片内按提交顺序消费。
+- 幂等键由 控制面 按 Stream 保存一小时，重放原回执不会延长有效期。每个 Stream 最多保留 262,144 个幂等键。满额时，新键返回 `429` 并附带 `Retry-After: 1`，已有键仍可重放或返回冲突。回执到期腾出名额后即可写入。未提供幂等键的请求不占用名额。升级已有控制面时，如果可能触及此上限，先暂停写入，待全部控制副本升级后恢复，以确保各节点采用同一准入规则。相同请求可跨进程、跨主库切换 重试并取得相同回执。相同键对应不同解压后载荷、媒体类型、分片键或 schema 版本时返回 `409`。`X-Schema-Version` 是转发标签，计算 schema 根据提交时的配置版本决定。
 - `429` 表示接入处理或待提交队列容量已满，或达到每流 WAL 积压和单窗口限额。`Retry-After: 1` 单位为秒。接入为读取、解压和解析保留并发额度，客户端断开时额度随后台处理结束释放。组提交前的载荷受单独的字节预算约束。网络中断和 `503` 时使用原幂等键重试。`413` 表示请求超出体积限制。
-- 接入获得上传槽位后，最多再等 200 毫秒收集同组请求。达到 64 个请求或累计输入达到 8 MiB 时，立即封装 WAL。队列连续 20 毫秒没有新到达时，若当前组内每个 Stream 的每个分片都不足 16 个请求，即可提前提交。任一分片已积累 16 个请求时，该组保留原合并窗口。对象写入和 Raft 提交所用的时间另计。
+- 接入获得上传槽位后，最多再等 200 毫秒收集同组请求。达到 64 个请求或累计输入达到 8 MiB 时，立即封装 WAL。队列连续 20 毫秒没有新到达时，若当前组内每个 Stream 的每个分片都不足 16 个请求，即可提前提交。任一分片已积累 16 个请求时，该组保留原合并窗口。对象写入和 控制面 提交所用的时间另计。
 - WAL 对象包含跨流混排的独立 Zstd 帧、SHA-256 摘要和尾部索引。计算和原始通路只做各自需要的 Range GET。包含多个流或分片的对象在所有引用均被确认后删除。接入预先登记上传意向，失效且未提交的上传由 GC 回收。Bucket 生命周期规则需保留未消费的 WAL、当前检查点及隔离输入引用的对象。
-- 控制面分别维护双路待处理序列和字节计数，状态查询和计算领取可跳过只在原始通路积压的批次。Worker 重试相同领取令牌时直接定位当前租约。上传意向、组提交回执和幂等记录按到期时间分批回收。Raft leader 执行对象回收，进程重启或安装快照后会重建这些索引。
-- 同分片的小批次可以共用一次租约和一次 Raft 确认。Worker 按原顺序逐批投递，每组上限为 16 批、未压缩输入合计 1 MiB，单个大批次仍可独立执行。同一 WAL 中物理相邻的帧可合并 Range GET，逐帧校验。原始通路要求目标一致，计算通路还要求计算计划和投递配置一致。窗口计算、增量状态更新和原始通路的 Stream 中继按单项领取。
+- 控制面分别维护双路待处理序列和字节计数，状态查询和计算领取可跳过只在原始通路积压的批次。Worker 重试相同领取令牌时直接定位当前租约。上传意向、组提交回执和幂等记录按到期时间分批回收。持有 PostgreSQL 会话锁的控制副本负责后台对象回收。数据库连接断开后其他控制副本可接管。
+- 同分片的小批次可以共用一次租约和一次 控制面 确认。Worker 按原顺序逐批投递，每组上限为 16 批、未压缩输入合计 1 MiB，单个大批次仍可独立执行。同一 WAL 中物理相邻的帧可合并 Range GET，逐帧校验。原始通路要求目标一致，计算通路还要求计算计划和投递配置一致。窗口计算、增量状态更新和原始通路的 Stream 中继按单项领取。
 - 无状态 SQL 在同一租约内复用 DataFusion 会话。每批重新注册自己的输入和阶段视图、重新规划并执行 SQL。成功后释放输入和视图，再向目标投递。查询失败会丢弃本次会话。
 - Worker 确认已成功的连续前缀，并在首个失败批次记录原因。运行超过一秒后，Worker 在当前批次结束时交回租约，余下批次可重新领取。Worker 退出时，尚未提交的前缀可能重新投递，保留原输出键，HTTP 计算结果复用已暂存的 outbox 字节。过期租约的迟到确认会被拒绝。
 - 接入逐批验证 Arrow 与带 Schema 的 JSON/Protobuf 数据。计算 Worker 读取已提交批次时再构建执行所需的列式输入。
 - HTTP Sink 接收原媒体类型或计算结果，并获得稳定的 `Idempotency-Key` 和流、分片信息。原始/微批还带批次序列，窗口带起止时间。计算结果在首次投递前写入临时 S3 outbox，重试发送同一组字节。2xx 应表示已持久化接收，接收端需要持久化去重以实现单次可见结果。对象 Sink 以稳定键做条件 PUT，重试复用同一个结果对象。
 - 配置 `{"type":"inbox","name":"results"}` 可使用 RustFlux 的持久 HTTP 接收端。Worker 通过 `RUSTFLUX_INGEST_URL` 发送带内部令牌的 HTTP 请求。接收端在 S3 的 `inbox/results/<sha256(Idempotency-Key)>` 条件写入结果，持久化后返回 `204`。同键同内容重发复用结果，同键异内容返回 `409`。单次可见交付的边界是该接收端保存的对象。
 - `compute.schema` 接收 Arrow `Schema` 的 JSON 序列化形式。`compute.window_ms` 开启按提交时间划分的分片内滚动窗口，范围 100 ms 至 24 h。窗口到期且所有输入已进入检查点后，SQL 在完整窗口上运行。每个窗口分片最多保留 32 MiB 原始输入、100,000 条记录和 512 个批次，计算输出最多 16 MiB。
-- 同组窗口输入可共享一个 S3 检查点对象，按各自偏移读取。重试遇到已有对象时校验所需帧的完整字节，不同长度的租约可回退到逐批暂存。窗口数据先写入 S3 检查点对象，计算游标和检查点引用随后在同一条 Raft 命令中推进。计算游标追平表示 WAL 已安全消费，未关闭窗口由 `open_windows` 和 `next_fire_ts` 跟踪。窗口关闭资格和租约均通过 Raft 确认。
+- 同组窗口输入可共享一个 S3 检查点对象，按各自偏移读取。重试遇到已有对象时校验所需帧的完整字节，不同长度的租约可回退到逐批暂存。窗口数据先写入 S3 检查点对象，计算游标和检查点引用随后在同一个数据库事务中推进。计算游标追平表示 WAL 已安全消费，未关闭窗口由 `open_windows` 和 `next_fire_ts` 跟踪。窗口关闭资格和租约均通过 控制面 确认。
 
 ## 计算失败恢复
 
 `GET /v1/streams/{id}/status` 的 `compute_failures` 按分片返回当前失败的 `id`、目标批次起始序列或窗口键、`reason` 和 Unix 毫秒时间 `failed_at`。查询执行失败会暂停相应计算分片，并标记 `requires_action: true`。资源不足、存储与投递错误继续自动重试，状态也会显示最近失败原因。
 
 - **修正后重试**。先用 `PUT /v1/pipelines/{id}` 保存修正后的 SQL，再对失败项提交 `{"action":"retry","revision":2}`，其中 `revision` 使用更新返回的值。恢复沿用原输入、分片、回执和计算目标。输入 Schema、窗口、聚合模式和 Sink 必须兼容。增量重试须沿用已有状态 Schema 和聚合语义。关闭已有增量状态的窗口时，可修正最终 SQL。
-- **隔离并继续**。提交 `{"action":"isolate"}` 后，Raft 保留指定批次的原 WAL 对象及帧索引，或保留失败窗口的暂存输入和已提交增量状态，然后解除计算分片的阻塞。计算游标包含已隔离的批次，原始游标仍按原始目标的确认独立推进。`isolated_compute_count` 显示累计隔离数。两路确认后，对象回收会保留隔离引用，混排 WAL 中同一对象的其他帧也会随之保留。隔离数据可按 `failure_id` 查询，其保留期不受引擎常规 GC 影响。
+- **隔离并继续**。提交 `{"action":"isolate"}` 后，控制面 保留指定批次的原 WAL 对象及帧索引，或保留失败窗口的暂存输入和已提交增量状态，然后解除计算分片的阻塞。计算游标包含已隔离的批次，原始游标仍按原始目标的确认独立推进。`isolated_compute_count` 显示累计隔离数。两路确认后，对象回收会保留隔离引用，混排 WAL 中同一对象的其他帧也会随之保留。隔离数据可按 `failure_id` 查询，其保留期不受引擎常规 GC 影响。
 
 恢复操作针对状态返回的失败 ID。已确认的隔离和该分片最近一次重试可用原参数重发。若失败项已变更或当前配置版本不匹配，提交会返回 `409`。
 
@@ -103,7 +115,7 @@ curl --fail-with-body \
 
 同一分片、同一通路、当前目标与失败项相同且仍待投递的完整批次会被改投。用原接入回执的 `seq_start` 和 `seq_end` 确定边界。计算窗口需使用 `{"type":"window","key":"…"}` 并填写状态中的完整窗口键。改投适用于 HTTP、Inbox 和对象目标。计算通路要求原始配置使用 HTTP 或 Inbox，以便从 outbox 复用已生成的结果。内部 Stream 路由和原生对象计算投递的失败仍可在状态中诊断。
 
-改投确认表示 Raft 已提交目标变更，Worker 收到新目标确认后才推进该通路的确认进度。操作保留原接入回执、投递 ID 和数据字节。选中项存在有效的投递租约时返回 `409`，可待该次尝试结束后用原参数重试。每个分片每条通路保留最近一次成功改投的回执。旧目标可能已经接收但确认丢失，此时两个不同的目标都可能看到同一投递，跨目标去重需要接收端共享去重状态。
+改投确认表示 控制面 已提交目标变更，Worker 收到新目标确认后才推进该通路的确认进度。操作保留原接入回执、投递 ID 和数据字节。选中项存在有效的投递租约时返回 `409`，可待该次尝试结束后用原参数重试。每个分片每条通路保留最近一次成功改投的回执。旧目标可能已经接收但确认丢失，此时两个不同的目标都可能看到同一投递，跨目标去重需要接收端共享去重状态。
 
 ## SQL 阶段和增量状态
 
@@ -124,25 +136,25 @@ curl --fail-with-body \
 
 增量状态以不可变 Arrow IPC 对象写入 S3 的 `aggregate/` 命名空间。编码按 1 MiB 缓冲块写入单个对象，读取按块校验完整字节流后解码。Pipeline 的 `max_state_bytes` 控制每代检查点大小，默认 16 MiB，可配置范围 1–64 MiB。合并阶段可保留相当于该预算 4 倍的上一代和本批中间 Arrow 缓冲，共享缓冲只计一次。
 
-对象键使用 Raft 发放租约的日志序号，同一窗口的不同计算尝试分别持久化。Raft 校验租约与上一代状态引用后，在一条命令中提交对象键、校验摘要和计算游标。
+每次计算尝试使用独立的租约代号命名状态对象。控制面在同一事务内校验租约和上一代状态引用，再提交新对象键、摘要及计算游标。
 
 超过检查点或合并缓冲上限时，控制面持久化暂停原因。状态接口的 `compute_blocked` 返回分片、受影响的起始序列、阶段和观测字节数。受影响分片保留未处理的 WAL 与上一代状态，原始通路和其他分片继续运行。用原 Pipeline 配置重新执行 `PUT` 并提高 `max_state_bytes`，即可重试已经接收的批次。仅调整预算时保留当前 Pipeline 版本和窗口。
 
-新一代提交后，上一代对象进入回收队列。窗口输出确认后，最终状态也按对象键回收。控制面定期分页扫描引擎的临时对象前缀，对照 Raft 的上传意向、待消费批次、窗口、租约和 Manifest 引用，清理迟到写入的 WAL、暂存输入、outbox 和检查点对象。从 SlateDB 格式切换时，请使用新的 Raft 数据目录和 S3 根前缀。
+新一代提交后，上一代对象进入回收队列。窗口输出确认后，最终状态也按对象键回收。控制面定期分页扫描引擎的临时对象前缀，对照 控制面 的上传意向、待消费批次、窗口、租约和 Manifest 引用，清理迟到写入的 WAL、暂存输入、outbox 和检查点对象。新部署应使用独立的数据库和 S3 根前缀。
 
 ### 统一 Checkpoint Barrier
 
-产生新计算状态或输入的 Stream 约每 5 秒在 Raft 中生成一次 Checkpoint Barrier。每个微批的 SQL DAG 只在计算租约完成时提交状态。Barrier 在同一个日志位置记录所有分片已提交的状态、精确的 `compute_cursor`、未关闭窗口的 `next_fire_ts` 和尚未确认的 WAL 输入。在途微批通过其原始 WAL 引用进入清单，接入和双路消费可继续。
+产生新计算状态或输入的 Stream 约每 5 秒在数据库事务中生成一次 Checkpoint Barrier。每个微批的 SQL DAG 只在计算租约完成时提交状态。Barrier 在同一个提交点记录所有分片已提交的状态、精确的 `compute_cursor`、未关闭窗口的 `next_fire_ts` 和尚未确认的 WAL 输入。在途微批通过其原始 WAL 引用进入清单，接入和双路消费可继续。
 
-待办批次、窗口与待发布清单在内存中共享不可变的计算配置。热更新为新输入分配配置，已有输入继续使用接收时的版本。Raft 快照编码结束后释放状态机读锁，再持久化编码结果，允许后续已提交日志在快照写盘期间继续应用。
+待办批次和窗口在 PostgreSQL 中按流、分片和键存储，重复计算计划以每流计划表引用。配置变更后，已接收的输入继续使用接收时的版本。
 
-Raft 快照将重复的计算配置编码成引用，将快照数据写入 Raft 数据目录中的独立文件。快照文件与目录项同步成功后，redb 事务才发布文件名和元数据。读取方取得文件句柄后可继续读取上一代，备份和迁移应包含整个数据目录。本地存储故障导致 Raft 停止时，控制进程以非零状态退出。Kubernetes 会重启容器；磁盘写满时需要先释放空间，重启后沿用原 PVC 恢复。控制节点重启时逐块解码，Raft 节点间传输用数据目录下的临时文件接收。每个 256 KiB 快照分块的 RPC 时限为 10 秒，最后一块的确认包含快照解码与持久化。旧 JSON 快照可直接读取，后续生成的快照采用新格式。旧二进制无法读取新格式，升级或回退需要按同一 Raft 组规划版本切换并保留原始备份。
+数据库主机及其物理副本负责控制元数据恢复。RustFlux 控制服务重启后从数据库读取；对象存储中的窗口状态、输入 WAL 和 Outbox 按已提交引用继续使用。
 
-新生成的 S3 Manifest 使用 v2 JSON。顶层 `plans` 按内容保存计算计划，待处理输入、窗口和已隔离窗口用整数索引引用各自的计划。Rust 调用方使用 `control_plane::Manifest::decode` 读取 v1 和 v2。v1 内联计划和已发布对象的摘要仍有效。升级时统一切换同一 Raft 组的所有控制节点，再启动新版 Worker，避免混用不理解批量确认命令或 v2 Barrier 的控制节点。
+新生成的 S3 Manifest 使用 v2 JSON。顶层 `plans` 按内容保存计算计划，待处理输入、窗口和已隔离窗口用整数索引引用各自的计划。Rust 调用方使用 `control_plane::Manifest::decode` 读取 v1 和 v2。v1 内联计划和已发布对象的摘要仍有效。
 
-Raft leader 通过条件 PUT 发布不可变的 `manifests/{stream}/{epoch}.json`。成功后用对应 epoch 和 SHA-256 摘要确认发布，状态接口的 `checkpoint` 返回最新清单引用。控制面重启后可重试同一 epoch，并校验已经写入的对象。确认内容冲突时，Raft 退役对应的待发布 epoch，继续保留上一份已发布清单，并为新清单分配新 epoch。待发布和当前清单引用的对象会保留，旧清单及已无引用的状态随新清单确认后回收。读取清单时遇到新旧 epoch 切换可重新查询状态接口。
+后台维护副本通过条件 PUT 发布不可变的 `manifests/{stream}/{epoch}.json`。成功后用对应 epoch 和 SHA-256 摘要确认发布，状态接口的 `checkpoint` 返回最新清单引用。控制面重启后可重试同一 epoch，并校验已经写入的对象。确认内容冲突时，控制面退役对应的待发布 epoch，继续保留上一份已发布清单，并为新清单分配新 epoch。待发布和当前清单引用的对象会保留，旧清单及已无引用的状态随新清单确认后回收。读取清单时遇到新旧 epoch 切换可重新查询状态接口。
 
-Worker 接管时用 Raft 中最新已确认的游标、WAL 引用和 S3 状态接续，保留清单发布之后已提交的进度。Raft 元数据仍是恢复的一部分。对象 Sink 以稳定键做条件写入，HTTP Sink 重试复用同一幂等键和 outbox 字节，并由接收端持久化去重。
+Worker 接管时用 PostgreSQL 中最新已确认的游标、WAL 引用和 S3 状态接续，保留清单发布之后已提交的进度。PostgreSQL 元数据仍是恢复的一部分。对象 Sink 以稳定键做条件写入，HTTP Sink 重试复用同一幂等键和 outbox 字节，并由接收端持久化去重。
 
 窗口也可以用 `compute.inputs` 声明最多 8 个附加输入，值为对应的 Arrow Schema。每个输入都写入同一 Stream 的接入端点，通过 `X-Input-Source` 选表，省略时使用 `input`。SQL 可在同一分片的窗口中执行 `FROM input JOIN labels ON input.id = labels.id`。多分片时，相关记录需选择相同的 `X-Partition-Key`，各输入需在同一处理时间窗口内提交。多输入模式保留完整窗口，源名称随原始 HTTP 数据转发。
 
@@ -164,26 +176,27 @@ Worker 接管时用 Raft 中最新已确认的游标、WAL 引用和 S3 状态�
 
 ## 拆分部署与自动伸缩
 
-`rustflux all` 启动单节点开发模式。生产拓扑分别运行 `control`、`ingest`、`raw` 和 `compute`。用 `RUSTFLUX_RAFT_MEMBERS=1=http://a:8080,2=http://b:8080,3=http://c:8080` 声明固定成员，控制节点分别设置 `RUSTFLUX_RAFT_ID` 和独立的 `RUSTFLUX_RAFT_DB`，仅指定节点设置 `RUSTFLUX_RAFT_BOOTSTRAP=1`。部署示例在 0 号 Pod 重启时也保留这个设置，由 OpenRaft 检查持久化的初始化状态；首次启动配置出错后可修正配置并重启，已有成员关系继续生效。数据面可以只设置 `RUSTFLUX_CONTROL_URLS`。内网应限制控制端口访问，并根据部署网络配置传输加密和 Sink 出站访问。
+生产部署分别运行 `control`、`ingest`、`raw` 和 `compute`。只有控制服务和本地整合模式 `all` 读取 `RUSTFLUX_POSTGRES_URL`。其他进程使用 `RUSTFLUX_CONTROL_URLS` 访问控制服务，多个地址以逗号分隔。每个控制副本都可以处理业务请求。定时器、Manifest 发布和垃圾回收通过专用 PG 会话锁选出一个执行者。
 
-[核心部署示例](deploy/core.yaml) 使用 3 个带独立 PVC 的控制节点、2 个接入节点以及分开的双路 Worker Deployment。构建镜像并替换示例镜像地址后，在目标命名空间预置以下 Secret。
+使用 `kubectl apply -k deploy` 部署两个无盘控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。替换示例镜像，并在命名空间预置下列 Secret。
 
 | Secret | 键 |
 | --- | --- |
 | `rustflux-storage` | `RUSTFLUX_S3_BUCKET`、`RUSTFLUX_S3_ROOT` 和所用对象存储的 endpoint、region、凭证 |
 | `rustflux-internal` | `RUSTFLUX_INTERNAL_TOKEN` |
 | `rustflux-api` | `RUSTFLUX_TOKEN`、`RUSTFLUX_ADMIN_TOKEN` |
+| `rustflux-postgres` | `url`，控制面使用的 PostgreSQL 连接配置 |
 | `rustflux-metrics` | `token`，用于单独授权指标抓取 |
 
-可用 [KEDA 示例](deploy/keda.yaml) 驱动两个 Worker Deployment 独立增减副本。Prometheus 逐个抓取控制节点上的 `/_metrics`，使用指标令牌和 `rustflux_cluster="rustflux"` 标签。仅 Raft leader 返回可线性一致读取的指标。队列有待处理数据或窗口到期时，`rustflux_worker_demand` 增加。没有可执行工作时，相应 Worker Pool 可缩为零。唤醒时间由抓取周期、KEDA 轮询和 Pod 启动时间共同决定。 [KEDA Prometheus scaler](https://keda.sh/docs/2.21/scalers/prometheus/)
+可用 [KEDA 示例](deploy/keda.yaml) 驱动两个 Worker Deployment 独立增减副本。Prometheus 逐个抓取控制节点上的 `/_metrics`，使用指标令牌和 `rustflux_cluster="rustflux"` 标签。各控制副本从 PG 主库读取同一套指标，示例用 `max` 合并副本。队列有待处理数据或窗口到期时，`rustflux_worker_demand` 增加。没有可执行工作时，相应 Worker Pool 可缩为零。唤醒时间由抓取周期、KEDA 轮询和 Pod 启动时间共同决定。 [KEDA Prometheus scaler](https://keda.sh/docs/2.21/scalers/prometheus/)
 
-每个窗口的所有输入持久化后，控制面按截止时间登记定时器。Raft leader 以 100 ms 周期检查到期定时器，提交唤醒后窗口进入可领取状态，计算槽位需求随之增加。同一次唤醒提交中，同一 Stream 的多个到期窗口合并计入 Warm Pool 需求。重启或安装 Raft 快照时，从窗口数据重建定时索引。状态接口通过 `last_window_wake_ts` 返回最近一次窗口唤醒的 Unix 毫秒时间，窗口等待 Worker 时可显示 `waking`。
+每个窗口的所有输入持久化后，控制面按截止时间登记定时器。后台维护副本以 100 ms 周期检查到期定时器，提交唤醒后窗口进入可领取状态，计算槽位需求随之增加。同一次唤醒提交中，同一 Stream 的多个到期窗口合并计入 Warm Pool 需求。控制副本接管后从已提交的窗口数据重建定时索引。状态接口通过 `last_window_wake_ts` 返回最近一次窗口唤醒的 Unix 毫秒时间，窗口等待 Worker 时可显示 `waking`。
 
-Pipeline 可用 `idle_suspend_ms` 启用作业级休眠，例如 `90000`。双路追平、租约结束且没有就绪窗口后，作业进入 `idle`，在空闲等待和 `draining` 期间，每个启用的通路保留至少一个目标槽位。最终清单持久化并由 Raft 确认后，作业进入 `suspended`，两路目标槽位归零。落盘的新写入、墙钟窗口到期和 watermark 使窗口就绪都能唤醒作业。唤醒记录在状态的 `job.last_wake` 中。若在最终清单发布过程中唤醒，旧清单可以继续发布，新作业状态保持有效。共享 Worker 池在所有作业均无槽位需求时可缩到零。
+Pipeline 可用 `idle_suspend_ms` 启用作业级休眠，例如 `90000`。双路追平、租约结束且没有就绪窗口后，作业进入 `idle`，在空闲等待和 `draining` 期间，每个启用的通路保留至少一个目标槽位。最终清单持久化并由 控制面 确认后，作业进入 `suspended`，两路目标槽位归零。落盘的新写入、墙钟窗口到期和 watermark 使窗口就绪都能唤醒作业。唤醒记录在状态的 `job.last_wake` 中。若在最终清单发布过程中唤醒，旧清单可以继续发布，新作业状态保持有效。共享 Worker 池在所有作业均无槽位需求时可缩到零。
 
-休眠清单随双路游标保存 Pipeline 配置、未过期回执、隔离引用、窗口状态和 watermark。需要从 S3 恢复时，使用最终清单及其引用对象所在的专用前缀，启动使用新 Raft 目录的控制面和接入端，并设置 `RUSTFLUX_RESTORE_MODE=1`。恢复模式暂停扫描孤儿对象。向恢复接口提交清单的 `epoch` 和 `sha256`（32 个字节组成的 JSON 数组）。可从 S3 文件名读取 epoch，并对清单原始字节计算 SHA-256。清单以每段最多 128 KiB 写入 Raft，完成校验后原子导入作业。中断后用原参数重试，可从已提交的位置继续。导入完成后重启至正常模式。若有 Stream 路由，先导入目标作业。恢复点以清单记录的游标为准。复用原前缀时，先停止原部署，并使用其最新休眠清单。若要长期保留恢复点或回到较早的恢复点，将清单及全部引用对象一并复制到独立前缀。
+休眠清单随双路游标保存 Pipeline 配置、未过期回执、隔离引用、窗口状态和 watermark。需要从 S3 恢复时，使用最终清单及其引用对象所在的专用前缀，启动使用新 PostgreSQL 数据库的控制面和接入端，并设置 `RUSTFLUX_RESTORE_MODE=1`。恢复模式暂停扫描孤儿对象。向恢复接口提交清单的 `epoch` 和 `sha256`（32 个字节组成的 JSON 数组）。可从 S3 文件名读取 epoch，并对清单原始字节计算 SHA-256。清单以每段最多 128 KiB 写入 PostgreSQL，完成校验后原子导入作业。中断后用原参数重试，可从已提交的位置继续。导入完成后重启至正常模式。若有 Stream 路由，先导入目标作业。恢复点以清单记录的游标为准。复用原前缀时，先停止原部署，并使用其最新休眠清单。若要长期保留恢复点或回到较早的恢复点，将清单及全部引用对象一并复制到独立前缀。
 
-调整并行度时，控制面为对应 Stream 暂停发放新计算租约，等待在途计算报告完成或租约到期，再用一条 Raft 命令生效新并行度并记录 `rescale_epoch`。计算租约有效期为 6 秒，在途 Worker 每 2 秒续期。异常退出后，从最后一次成功续期起最多等待一个租约周期，之后其他 Worker 可以接管。接入和原始通路持续运行，原始通路直接采用目标并行度。通过 `PUT` 单独调整并行度也使用同一屏障，并保留窗口的配置版本。
+调整并行度时，控制面为对应 Stream 暂停发放新计算租约，等待在途计算报告完成或租约到期，再用一个数据库事务生效新并行度并记录 `rescale_epoch`。计算租约有效期为 6 秒，在途 Worker 每 2 秒续期。异常退出后，从最后一次成功续期起最多等待一个租约周期，之后其他 Worker 可以接管。接入和原始通路持续运行，原始通路直接采用目标并行度。通过 `PUT` 单独调整并行度也使用同一屏障，并保留窗口的配置版本。
 
 启用 Pipeline 的 `autoscale: true` 后，控制面根据最近约 30 秒的接入量、每个槽位的实测消费速率及当前积压，计算 30 秒追平所需的槽位数。目标受 `parallelism` 和有积压的虚拟分片数限制，窗口到期可直接触发计算池。两个通路的目标可从状态接口的 `raw_target_slots`、`compute_target_slots` 查看。
 
@@ -191,7 +204,7 @@ Pipeline 可用 `idle_suspend_ms` 启用作业级休眠，例如 `90000`。双�
 
 在 EC2 Spot 上，可为数据面角色设置 `RUSTFLUX_AWS_SPOT_NOTICE=1`。进程通过 IMDSv2 检查中断通知，收到通知后停止领取新任务，完成在途任务后退出。分片后续从共享状态继续，异常退出则由租约到期接管。节点替换交由 EC2/EKS 调度。 [EC2 Spot 中断通知](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/spot-instance-termination-notices.html)
 
-当前 Raft 成员固定，运维时应保留控制面多数节点及其持久卷。SQL 阶段作为 DataFusion 视图执行，计算 Worker 通过租约领取工作。原方案中的固定连续分片区间、指定 Worker 预分配、分规格 Warm Pool 和按作业发放的 STS 凭证仍待实现。
+SQL 阶段作为 DataFusion 视图执行，计算 Worker 通过租约领取工作。原方案中的固定连续分片区间、指定 Worker 预分配、分规格 Warm Pool 和按作业发放的 STS 凭证仍待实现。
 
 ## 验证
 
@@ -205,17 +218,20 @@ S3 集成测试使用已创建、可写的测试 Bucket 和独立随机前缀。
 
 `killed_worker_replays_unconfirmed_prefix_and_only_advances_to_first_failure` 在第二个 HTTP 输出已到达时强杀 Worker。替代 Worker 使用相同键和字节重发，遇到 410 只确认第一个批次。接收端恢复后核对全部输出、双路游标和原接入回执。
 
-`repairs_and_isolates_failed_compute_without_losing_accepted_input` 在 OrbStack + RustFS 上启动三个控制节点，验证修正 SQL 后使用原输入重试、隔离后同分片继续消费、双路游标独立推进，以及 leader 切换和重启后仍能读取隔离帧。
+`repairs_and_isolates_failed_compute_without_losing_accepted_input` 在 OrbStack + RustFS 上启动三个控制节点，验证修正 SQL 后使用原输入重试、隔离后同分片继续消费、双路游标独立推进，以及控制副本切换和重启后仍能读取隔离帧。
 
-`serverless::` 用例使用生产槽位指标管理本地 Worker 子进程，验证真实进程归零、写入与窗口唤醒、新 Raft 数据库从 RustFS 清单恢复、跨分片事件时间 Join 和 HTTP inbox 重试去重。
+`serverless::` 用例使用生产槽位指标管理本地 Worker 子进程，验证真实进程归零、写入与窗口唤醒、新 PostgreSQL 数据库从 RustFS 清单恢复、跨分片事件时间 Join 和 HTTP inbox 重试去重。
 
 `oversized_manifest_import_resumes_and_preserves_window_outputs` 验证 96 个窗口共享一个 v2 计划，再从 RustFS 恢复同一数据的超过 16 MiB 的 v1 最终清单，中途重启控制面后续传，核对窗口、回执与两路输出。`watermark_stall_enforces_stream_window_budgets_after_wal_drains` 分别验证窗口数和字节额度都能触发反压，推进 watermark 后恢复写入并回收额度。
 
-`restores_snapshot_with_a_full_dual_lane_backlog` 可在 OrbStack 中连接 RustFS，生成 4,096 个双路待处理批次并确认触发了 Raft 快照。用例在 Worker 启动前记录恢复耗时和控制进程峰值 RSS，随后核对两路输出、游标、积压字节、窗口检查点和幂等回执。
+`stalled_stream_commit_keeps_other_stream_writable` 在一个流的 WAL 已上传时阻塞其元数据事务，检查另一个流仍能通过独立控制副本完成写入。释放锁后重放原请求，校验序列和回执。
 
-`catches_up_after_interrupting_a_large_raft_snapshot` 在同一 OrbStack Linux 环境启动三个控制节点，用 RustFS 存放 WAL 和计算结果。准备积压时遇到控制请求暂时失败，用同一 WAL 对象键和原批次重试。落后节点收到至少 2 MiB 快照数据后，测试关闭其入站 Raft TCP 连接并阻断出站 Raft 请求 2 秒。重新连通后，在 3 MiB 偏移处对每次请求额外延迟 350 毫秒，验证该块得到确认。用例记录重新连通后首个成功块的偏移、快照安装和日志尾部追平耗时，以及接收进程的峰值 RSS（`/proc` 的 `VmHWM`）。随后让恢复节点当选 leader，核对积压字节及独立推进的双路游标，重试快照及日志尾部记录的幂等令牌，并逐条验证两路各 12,292 条输出。可在下方 `--` 前添加用例名，并在 `--ignored` 后加 `--nocapture` 查看测量结果。
+PG 集成测试使用 `psql` 和 `RUSTFLUX_TEST_PG_URL` 指定的专用测试实例。测试角色需要 CREATEDB 权限，每个用例创建并回收独立数据库。同步复制策略与实际服务一致。本地单库开发可显式设置 `RUSTFLUX_PG_ALLOW_STANDALONE=1`。
+
+OpenRaft 快照与传输故障用例仅在 `--features raft` 的构建中启用。
 
 ```sh
+RUSTFLUX_TEST_PG_URL='postgresql://test@127.0.0.1/postgres?sslmode=disable' \
 RUSTFLUX_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
 RUSTFLUX_TEST_S3_BUCKET=rustflux-test \
 RUSTFLUX_TEST_S3_ACCESS_KEY='<access-key>' \

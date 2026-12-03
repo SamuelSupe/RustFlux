@@ -98,7 +98,38 @@ impl Header {
             matches!((self.version, &self.plans), (1, None) | (2, Some(_))),
             "unsupported manifest version or missing plan table"
         );
-        Ok(crate::snapshot_codec::decode_manifest(self.plans, body)?)
+        Ok(crate::snapshot_codec::decode_manifest(
+            self.plans.map(Arc::from),
+            body,
+        )?)
+    }
+}
+
+pub(crate) struct PlanTable<'a> {
+    pub(crate) indices: HashMap<usize, u64>,
+    pub(crate) plans: Vec<&'a Compute>,
+}
+
+impl<'a> PlanTable<'a> {
+    pub(crate) fn build(all: impl Iterator<Item = &'a Arc<Compute>>) -> anyhow::Result<Self> {
+        let mut indices = HashMap::new();
+        let mut definitions = HashMap::new();
+        let mut plans = Vec::new();
+        for plan in all {
+            let address = Arc::as_ptr(plan) as usize;
+            if let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(address) {
+                // Separate allocations can represent the same plan after recovery.
+                let id = definitions
+                    .entry(serde_json::to_vec(plan)?)
+                    .or_insert_with(|| {
+                        let id = plans.len() as u64;
+                        plans.push(plan.as_ref());
+                        id
+                    });
+                slot.insert(*id);
+            }
+        }
+        Ok(Self { indices, plans })
     }
 }
 
@@ -115,9 +146,6 @@ impl Manifest {
             #[serde(flatten)]
             manifest: &'a Manifest,
         }
-        let mut indices = HashMap::new();
-        let mut definitions = HashMap::new();
-        let mut plans = Vec::new();
         let shard_plans = self.shards.values().flat_map(|shard| {
             shard
                 .windows
@@ -133,20 +161,7 @@ impl Manifest {
                 IsolatedInput::Window { window } => Some(&window.compute),
                 IsolatedInput::Batch { .. } => None,
             });
-        for plan in shard_plans.chain(isolated) {
-            let address = Arc::as_ptr(plan) as usize;
-            if let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(address) {
-                // Separate allocations can represent the same plan after recovery.
-                let id = definitions
-                    .entry(serde_json::to_vec(plan)?)
-                    .or_insert_with(|| {
-                        let id = plans.len() as u64;
-                        plans.push(plan.as_ref());
-                        id
-                    });
-                slot.insert(*id);
-            }
-        }
+        let PlanTable { indices, plans } = PlanTable::build(shard_plans.chain(isolated))?;
         Ok(crate::snapshot_codec::encode_with_table(indices, || {
             serde_json::to_vec(&Wire {
                 plans,

@@ -8,8 +8,8 @@ use crate::{Manifest, RESTORE_CHUNK_BYTES, RestoreSource};
 #[derive(Deserialize, Serialize)]
 pub(super) struct StagedRestore {
     pub(super) source: RestoreSource,
-    received: u64,
-    chunks: Vec<String>,
+    pub(super) received: u64,
+    pub(super) chunks: Vec<String>,
 }
 
 impl Catalog {

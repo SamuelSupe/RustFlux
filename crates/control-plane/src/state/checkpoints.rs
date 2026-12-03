@@ -266,7 +266,7 @@ fn unpin(pins: &mut BTreeMap<String, usize>, objects: BTreeSet<String>) {
 }
 
 impl Stream {
-    fn checkpoint_due(&self, now: u64) -> bool {
+    pub(super) fn checkpoint_due(&self, now: u64) -> bool {
         if self
             .job
             .as_ref()

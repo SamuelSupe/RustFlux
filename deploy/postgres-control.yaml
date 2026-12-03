@@ -1,0 +1,91 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rustflux-network
+data:
+  RUSTFLUX_BIND: 0.0.0.0:8080
+  RUSTFLUX_CONTROL_URLS: http://rustflux-control:8080
+  RUSTFLUX_INGEST_URL: http://rustflux-ingest:8080
+  RUSTFLUX_WORKER_SLOTS: "1"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rustflux-control
+spec:
+  selector:
+    app: rustflux-control
+  ports:
+    - port: 8080
+      name: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rustflux-control
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: rustflux-control
+  template:
+    metadata:
+      labels:
+        app: rustflux-control
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 75
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: rustflux
+          image: rustflux:0.1.0
+          args: [control]
+          envFrom:
+            - configMapRef:
+                name: rustflux-network
+            - secretRef:
+                name: rustflux-storage
+            - secretRef:
+                name: rustflux-internal
+          env:
+            - name: RUSTFLUX_POSTGRES_URL
+              valueFrom:
+                secretKeyRef:
+                  name: rustflux-postgres
+                  key: url
+            - name: RUSTFLUX_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: rustflux-metrics
+                  key: token
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: rustflux-control
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: rustflux-control

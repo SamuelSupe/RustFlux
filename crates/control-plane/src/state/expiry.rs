@@ -89,7 +89,7 @@ impl Stream {
 }
 
 impl Catalog {
-    pub(super) fn enforce_receipt_cap(&mut self) {
+    pub(crate) fn enforce_receipt_cap(&mut self) {
         while self.receipts.len() > MAX_COMMIT_RECEIPTS {
             let Some((deadline, object)) = self.receipt_expirations.pop_first() else {
                 break;

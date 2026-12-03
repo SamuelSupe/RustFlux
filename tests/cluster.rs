@@ -13,9 +13,11 @@ mod recovery;
 #[path = "cluster/serverless.rs"]
 mod serverless;
 
+#[cfg(feature = "raft")]
 #[path = "cluster/snapshot.rs"]
 mod snapshot;
 
+#[cfg(feature = "raft")]
 #[path = "cluster/snapshot_transfer.rs"]
 mod snapshot_transfer;
 
@@ -56,7 +58,13 @@ const INTERNAL: &str = "rustflux-qa-internal-token";
 const ADMIN: &str = "rustflux-qa-admin-token";
 const INGEST: &str = "rustflux-qa-ingest-token";
 
+#[cfg(not(feature = "raft"))]
+#[path = "cluster/pg_database.rs"]
+mod pg_database;
+
 struct S3 {
+    #[cfg(not(feature = "raft"))]
+    pg: pg_database::Databases,
     endpoint: String,
     bucket: String,
     root: String,
@@ -68,6 +76,8 @@ impl S3 {
     fn from_env() -> Result<Self> {
         Ok(Self {
             endpoint: std::env::var("RUSTFLUX_TEST_S3_ENDPOINT")?,
+            #[cfg(not(feature = "raft"))]
+            pg: pg_database::Databases::new()?,
             bucket: std::env::var("RUSTFLUX_TEST_S3_BUCKET")?,
             root: format!("cluster-qa-{}", Uuid::now_v7()),
             access: std::env::var("RUSTFLUX_TEST_S3_ACCESS_KEY")?,
@@ -136,6 +146,23 @@ impl Process {
             .env("RUSTFLUX_WORKER_SLOTS", "2")
             .env("TOKIO_WORKER_THREADS", "2")
             .stdout(Stdio::null());
+        #[cfg(not(feature = "raft"))]
+        {
+            let urls = members
+                .split(',')
+                .filter_map(|member| member.split_once('=').map(|(_, url)| url))
+                .collect::<Vec<_>>()
+                .join(",");
+            command.env("RUSTFLUX_CONTROL_URLS", urls);
+            if let Some((_, path)) = control {
+                command.env(
+                    "RUSTFLUX_POSTGRES_URL",
+                    s3.pg
+                        .url(path.file_name().is_some_and(|name| name == "fresh.redb")),
+                );
+            }
+        }
+        #[cfg(feature = "raft")]
         if let Some((id, path)) = control {
             command
                 .env("RUSTFLUX_RAFT_ID", id.to_string())

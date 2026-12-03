@@ -17,7 +17,7 @@ enum EncodePlans {
 }
 
 enum DecodePlans {
-    Table(Vec<Arc<Compute>>),
+    Table(Arc<[Arc<Compute>]>),
     Compact(Vec<Arc<Compute>>),
     Legacy(HashMap<Vec<u8>, Arc<Compute>>),
 }
@@ -70,7 +70,7 @@ pub(crate) fn encode_with_table<T>(indices: HashMap<usize, u64>, encode: impl Fn
 }
 
 pub(crate) fn decode_manifest<T>(
-    plans: Option<Vec<Arc<Compute>>>,
+    plans: Option<Arc<[Arc<Compute>]>>,
     decode: impl FnOnce() -> T,
 ) -> T {
     let mode = match plans {
@@ -93,12 +93,14 @@ impl<'de> Visitor<'de> for PlanVisitor {
     fn visit_u64<E: Error>(self, id: u64) -> Result<Self::Value, E> {
         DECODE
             .with(|slot| match slot.borrow().as_ref() {
-                Some(DecodePlans::Compact(plans) | DecodePlans::Table(plans)) => {
-                    usize::try_from(id)
-                        .ok()
-                        .and_then(|id| plans.get(id))
-                        .cloned()
-                }
+                Some(DecodePlans::Compact(plans)) => usize::try_from(id)
+                    .ok()
+                    .and_then(|id| plans.get(id))
+                    .cloned(),
+                Some(DecodePlans::Table(plans)) => usize::try_from(id)
+                    .ok()
+                    .and_then(|id| plans.get(id))
+                    .cloned(),
                 _ => None,
             })
             .ok_or_else(|| E::custom(format!("unknown snapshot compute plan {id}")))

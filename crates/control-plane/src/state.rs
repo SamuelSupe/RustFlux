@@ -5,6 +5,8 @@ mod expiry;
 mod leases;
 mod lifecycle;
 mod objects;
+#[cfg(not(feature = "raft"))]
+pub(crate) mod pg_rows;
 mod recovery;
 mod restore;
 mod routes;
