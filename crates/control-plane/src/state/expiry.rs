@@ -4,7 +4,7 @@ use super::{Catalog, Stream};
 
 const EXPIRE_LIMIT: usize = 32_768;
 pub(super) const MAX_COMMIT_RECEIPTS: usize = 16_384;
-pub(super) const MAX_STREAM_DEDUP_ENTRIES: usize = 262_144;
+pub(crate) const MAX_STREAM_DEDUP_ENTRIES: usize = 262_144;
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Expiry {
@@ -49,15 +49,17 @@ impl Stream {
         }
     }
 
+    // At capacity, this many finite receipts must have expired before a new key fits.
+    // A stream containing only pinned receipts may have no such deadline.
+    pub(super) fn dedup_slot_deadline(&self) -> Option<u64> {
+        let offset = self.dedup.len().checked_sub(MAX_STREAM_DEDUP_ENTRIES)?;
+        self.dedup_expirations.iter().nth(offset).map(|(at, _)| *at)
+    }
+
     pub(super) fn dedup_full(&self, key: &str, now: u64) -> bool {
         self.dedup.len() >= MAX_STREAM_DEDUP_ENTRIES
             && !self.dedup.contains_key(key)
-            && self
-                .dedup_expirations
-                .iter()
-                .take_while(|(deadline, _)| *deadline <= now)
-                .nth(self.dedup.len() - MAX_STREAM_DEDUP_ENTRIES)
-                .is_none()
+            && self.dedup_slot_deadline().is_none_or(|at| at > now)
     }
 
     pub(super) fn enforce_dedup_cap(

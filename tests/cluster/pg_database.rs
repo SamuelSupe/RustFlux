@@ -42,6 +42,15 @@ impl Databases {
         cmd
     }
 
+    fn execute(&self, sql: &str) -> Result<()> {
+        let status = self
+            .command(Url::parse(&self.url(false))?)
+            .args(["-c", sql])
+            .status()?;
+        ensure!(status.success(), "catalog fixture failed");
+        Ok(())
+    }
+
     fn hold_stream(&self) -> Result<Process> {
         use std::io::{BufRead, BufReader, Write};
         let mut child = Process(
@@ -169,10 +178,34 @@ async fn stalled_stream_commit_keeps_other_stream_writable() -> Result<()> {
     Ok(())
 }
 
+fn raw_part(name: &str, offset: u64) -> control_plane::Part {
+    control_plane::Part {
+        stream: name.into(),
+        revision: 1,
+        shard: 0,
+        batch_id: name.into(),
+        idem: Some(name.into()),
+        digest: [0; 32],
+        records: 1,
+        content_type: NDJSON.into(),
+        schema_version: None,
+        source: None,
+        partition: None,
+        event_time_ms: None,
+        relay: None,
+        frame: wal_format::Frame {
+            offset,
+            length: 1,
+            original_len: 1,
+            sha256: [0; 32],
+        },
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
 async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() -> Result<()> {
-    use control_plane::{Command as Cmd, Control, Lane, Part, Problem, Reply};
+    use control_plane::{Command as Cmd, Control, Lane, Problem, Reply};
     let dbs = Databases::new()?;
     let backend = Control::open_postgres(&dbs.url(false)).await?;
     let local = "http://local".to_owned();
@@ -194,27 +227,7 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
             })
             .await?;
         assert!(matches!(reply, Reply::Pipeline(v) if v.is_ok()));
-        parts.push(Part {
-            stream: name.into(),
-            revision: 1,
-            shard: 0,
-            batch_id: name.into(),
-            idem: Some(name.into()),
-            digest: [0; 32],
-            records: 1,
-            content_type: NDJSON.into(),
-            schema_version: None,
-            source: None,
-            partition: None,
-            event_time_ms: None,
-            relay: None,
-            frame: wal_format::Frame {
-                offset: 8 + i as u64,
-                length: 1,
-                original_len: 1,
-                sha256: [0; 32],
-            },
-        });
+        parts.push(raw_part(name, 8 + i as u64));
     }
     let reply = client
         .write(Cmd::Prepare {
@@ -291,5 +304,172 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
         anyhow::bail!("lost receipt after GC")
     };
     assert_eq!(replayed, receipts);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn scoped_requests_respect_time_recorded_by_other_entities() -> Result<()> {
+    use control_plane::{
+        Command as Cmd, Control, Problem, Reply, Request, ResponseBody, UPLOAD_MS,
+    };
+    let dbs = Databases::new()?;
+    let control = Control::open_postgres(&dbs.url(false)).await?;
+    let prepare = |key: &str| {
+        Request::Write(Cmd::Prepare {
+            object: key.to_owned(),
+            now: 0,
+        })
+    };
+    for key in ["wal/old", "wal/other"] {
+        assert!(matches!(
+            control.request(prepare(key)).await?,
+            ResponseBody::Write(Reply::Unit(Ok(())))
+        ));
+    }
+    // Model a promoted primary whose wall clock trails an unrelated durable write.
+    dbs.execute(&format!(
+        "UPDATE rustflux_catalog_v1 SET body=convert_to(
+        ((extract(epoch from clock_timestamp())*1000)::bigint + {UPLOAD_MS} + 1)::text, 'UTF8')
+        WHERE kind=2 AND owner='wal/other' AND field='time'"
+    ))?;
+    assert!(matches!(
+        control.request(prepare("wal/old")).await?,
+        ResponseBody::Write(Reply::Unit(Err(Problem::Expired)))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn orphan_scan_keeps_staged_manifest_and_pending_upload() -> Result<()> {
+    use control_plane::{
+        Command as Cmd, Control, Reply, Request, ResponseBody, RestoreSource, manifest_key,
+    };
+    let dbs = Databases::new()?;
+    let control = Control::open_postgres(&dbs.url(false)).await?;
+    let wal = format!("wal/{}", Uuid::now_v7());
+    let orphan = format!("wal/{}", Uuid::now_v7());
+    let staged = manifest_key("recovering", 1);
+    let obsolete = manifest_key("recovering", 2);
+    assert!(matches!(
+        control
+            .request(Request::Write(Cmd::Prepare {
+                object: wal.clone(),
+                now: 0
+            }))
+            .await?,
+        ResponseBody::Write(Reply::Unit(Ok(())))
+    ));
+    let source = RestoreSource {
+        stream: "recovering".into(),
+        epoch: 1,
+        bytes: 32,
+        sha256: [0; 32],
+    };
+    assert!(matches!(
+        control
+            .request(Request::Write(Cmd::BeginRestore { source }))
+            .await?,
+        ResponseBody::Write(Reply::RestoreOffset(Ok(0)))
+    ));
+    let ResponseBody::CheckpointOrphans(found) = control
+        .request(Request::CheckpointOrphans(vec![
+            staged,
+            orphan.clone(),
+            wal,
+            obsolete.clone(),
+        ]))
+        .await?
+    else {
+        anyhow::bail!("expected orphan list")
+    };
+    assert_eq!(found, [orphan, obsolete]);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn grouped_commit_crossing_receipt_limit_preserves_live_keys() -> Result<()> {
+    use control_plane::{
+        Admission, Command as Cmd, Control, Problem, Reply, Request, ResponseBody,
+    };
+    let dbs = Databases::new()?;
+    let control = Control::open_postgres(&dbs.url(false)).await?;
+    let pipeline = serde_json::from_value(serde_json::json!({
+        "shards":1,"parallelism":1,"raw":{"type":"object","prefix":"raw"}
+    }))?;
+    assert!(matches!(control.request(Request::Write(Cmd::Configure {
+        stream:"hot".into(), pipeline:Box::new(pipeline), now:None, check_pending_routes:true
+    })).await?, ResponseBody::Write(Reply::Pipeline(p)) if p.is_ok()));
+    let commit = async |object: &str, keys: &[&str]| -> Result<_> {
+        assert!(matches!(
+            control
+                .request(Request::Write(Cmd::Prepare {
+                    object: object.into(),
+                    now: 0
+                }))
+                .await?,
+            ResponseBody::Write(Reply::Unit(Ok(())))
+        ));
+        let parts = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                let mut part = raw_part("hot", 8 + i as u64);
+                part.idem = Some((*k).into());
+                part.batch_id = (*k).into();
+                part
+            })
+            .collect();
+        let ResponseBody::Write(Reply::Commit(Ok(items))) = control
+            .request(Request::Write(Cmd::Commit {
+                object: object.into(),
+                parts,
+                now: 0,
+                limits: Default::default(),
+            }))
+            .await?
+        else {
+            anyhow::bail!("group commit failed")
+        };
+        Ok(items)
+    };
+    let seed = commit("wal/seed", &["seed"]).await?;
+    // Populate the durable catalog from one genuine receipt without 262,142 HTTP calls.
+    dbs.execute(
+        r#"INSERT INTO rustflux_catalog_v1 SELECT 1,'hot','d:'||to_json('old-'||i)::text,body
+        FROM rustflux_catalog_v1 CROSS JOIN generate_series(1,262142) i
+        WHERE kind=1 AND owner='hot' AND field='d:"seed"'"#,
+    )?;
+    let result = commit("wal/group", &["seed", "last", "overflow"]).await?;
+    assert_eq!(result[0], seed[0]);
+    assert_eq!(result[1].as_ref().unwrap().seq_end, 2);
+    assert_eq!(result[2], Err(Problem::Full));
+    let admit = async |k: &str| {
+        control
+            .request(Request::Admit {
+                stream: "hot".into(),
+                key: Some(k.into()),
+                digest: [0; 32],
+            })
+            .await
+    };
+    assert!(
+        matches!(admit("old-1").await?, ResponseBody::Admit(Ok(Admission::Duplicate(r))) if seed[0].as_ref() == Ok(&r))
+    );
+    assert!(matches!(
+        admit("overflow").await?,
+        ResponseBody::Admit(Err(Problem::Full))
+    ));
+    // A pre-upgrade presence marker must make the same admission decision.
+    dbs.execute(
+        "UPDATE rustflux_catalog_v1 SET body=convert_to('true','UTF8')
+        WHERE kind=1 AND owner='hot' AND field='h:quota'",
+    )?;
+    assert!(matches!(
+        admit("overflow").await?,
+        ResponseBody::Admit(Err(Problem::Full))
+    ));
     Ok(())
 }

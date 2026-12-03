@@ -8,7 +8,7 @@ use anyhow::ensure;
 use pool::Pool;
 use std::sync::atomic::AtomicBool;
 use tokio_postgres::{IsolationLevel, Transaction};
-use transaction::Scope;
+use transaction::{ReadScope, Scope};
 
 #[derive(Clone)]
 pub struct Control {
@@ -78,7 +78,7 @@ impl Control {
         let (mut old, mut catalog) = if let Some(projection) = projection {
             projection.load(&tx).await?
         } else {
-            let old = transaction::load(&tx, scope.as_ref()).await?;
+            let old = transaction::write_rows(&tx, scope.as_ref(), &command).await?;
             let catalog = Catalog::pg_unpack(&old)?;
             (old, catalog)
         };
@@ -101,7 +101,7 @@ impl Control {
             transaction::restore_chunks(&tx, &mut old, name).await?;
             catalog = Catalog::pg_unpack(&old)?;
         }
-        let now = database_time(&tx, projected).await?.max(catalog.pg_clock());
+        let now = database_time(&tx).await?.max(catalog.pg_clock());
         stamp(&mut command, now);
         let empty = match &command {
             Command::Claim { lane, token, .. } if !catalog.can_claim(*lane, token, now) => {
@@ -143,7 +143,7 @@ impl Control {
 
     async fn read<T>(
         &self,
-        stream: Option<&str>,
+        scope: ReadScope<'_>,
         read: impl FnOnce(&Catalog, u64) -> T,
     ) -> Result<T> {
         let mut client = self.pool.get().await?;
@@ -153,9 +153,8 @@ impl Control {
             .read_only(true)
             .start()
             .await?;
-        let now = database_time(&tx, false).await?;
-        let scope = stream.map(Scope::stream);
-        let rows = transaction::load(&tx, scope.as_ref()).await?;
+        let now = database_time(&tx).await?;
+        let rows = transaction::read_rows(&tx, scope).await?;
         let catalog = Catalog::pg_unpack(&rows)?;
         let result = read(&catalog, now.max(catalog.pg_clock()));
         tx.commit().await?;
@@ -176,14 +175,19 @@ impl Control {
             .read_only(true)
             .start()
             .await?;
-        let now = database_time(&tx, false).await?;
+        let now = database_time(&tx).await?;
         let mut rows = transaction::admission(&tx, stream, key).await?;
         let mut catalog = Catalog::pg_unpack(&rows)?;
         if let Some(target) = catalog.route_target(stream) {
             rows.extend(transaction::admission(&tx, target, None).await?);
             catalog = Catalog::pg_unpack(&rows)?;
         }
-        let result = catalog.admit(stream, key, digest, now);
+        let result = if transaction::quota_blocks(&rows, stream, key, now.max(catalog.pg_clock()))?
+        {
+            Err(Problem::Full)
+        } else {
+            catalog.admit(stream, key, digest, now)
+        };
         tx.commit().await?;
         client.release();
         Ok(ResponseBody::Admit(result))
@@ -193,13 +197,13 @@ impl Control {
         match request {
             Request::Write(cmd) => Ok(ResponseBody::Write(self.write(cmd).await?)),
             Request::Status(name) => {
-                self.read(Some(&name), |c, now| {
+                self.read(ReadScope::Stream(&name), |c, now| {
                     ResponseBody::Status(Box::new(c.status(&name, now)))
                 })
                 .await
             }
             Request::Isolation { stream, failure_id } => {
-                self.read(Some(&stream), |c, _| {
+                self.read(ReadScope::Stream(&stream), |c, _| {
                     ResponseBody::Isolation(Box::new(c.isolation(&stream, failure_id).cloned()))
                 })
                 .await
@@ -209,8 +213,14 @@ impl Control {
                 key,
                 digest,
             } => self.admit(&stream, key.as_deref(), digest).await,
-            Request::CheckpointOrphans(objects) => {
-                self.read(None, |c, _| {
+            Request::CheckpointOrphans(mut objects) => {
+                objects.truncate(CHECKPOINT_SWEEP_LIMIT);
+                let wal: Vec<_> = objects
+                    .iter()
+                    .filter(|o| o.starts_with(WAL_OBJECTS))
+                    .cloned()
+                    .collect();
+                self.read(ReadScope::Operations { objects: &wal }, |c, _| {
                     ResponseBody::CheckpointOrphans(c.checkpoint_orphans(objects))
                 })
                 .await
@@ -300,19 +310,21 @@ impl Control {
         Ok(rows.into_iter().map(|row| row.get(0)).collect())
     }
     pub async fn pending_manifest(&self, stream: &str) -> Result<Option<Arc<Manifest>>> {
-        self.read(Some(stream), |c, _| c.pending_manifest(stream).cloned())
-            .await
+        self.read(ReadScope::Manifest(stream), |c, _| {
+            c.pending_manifest(stream).cloned()
+        })
+        .await
     }
 }
 
-async fn database_time(tx: &Transaction<'_>, projected: bool) -> Result<u64> {
+async fn database_time(tx: &Transaction<'_>) -> Result<u64> {
     // An unrelated scoped commit may be ahead of wall time after a clock rollback.
     let row = tx
         .query_one(
             "SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint, NOT pg_is_in_recovery(),
-                CASE WHEN $1 THEN (SELECT body FROM rustflux_catalog_v1 WHERE field='time'
-                    AND kind IN (1,2) ORDER BY length(body) DESC, body DESC LIMIT 1) END",
-            &[&projected],
+                (SELECT body FROM rustflux_catalog_v1 WHERE field='time'
+                    AND kind IN (1,2) ORDER BY length(body) DESC, body DESC LIMIT 1)",
+            &[],
         )
         .await?;
     ensure!(
@@ -328,7 +340,7 @@ async fn database_time(tx: &Transaction<'_>, projected: bool) -> Result<u64> {
 }
 
 async fn metrics(State(control): State<Control>) -> Response {
-    let result = time::timeout(Duration::from_secs(2),control.read(None, |c,now| {
+    let result = time::timeout(Duration::from_secs(2),control.read(ReadScope::Operations { objects: &[] }, |c,now| {
         let d=c.demand(now);
         let mut body=format!("# TYPE rustflux_worker_demand gauge\nrustflux_worker_demand{{lane=\"raw\"}} {}\nrustflux_worker_demand{{lane=\"compute\"}} {}\n# TYPE rustflux_warm_slots gauge\nrustflux_warm_slots {}\n# TYPE rustflux_warm_pool_target gauge\nrustflux_warm_pool_target {}\n",d.raw,d.compute,d.warm_slots,d.warm_target);
         c.write_window_metrics(&mut body,now); body

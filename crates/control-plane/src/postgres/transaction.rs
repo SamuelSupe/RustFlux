@@ -1,8 +1,8 @@
 use crate::{
-    Command,
+    Command, Part, relay_key,
     state::{
         Catalog,
-        pg_rows::{GLOBAL, Rows},
+        pg_rows::{GLOBAL, MAX_STREAM_DEDUP_ENTRIES, Rows},
     },
     warm_pool::WarmPool,
 };
@@ -67,14 +67,109 @@ pub(super) async fn lock(tx: &Transaction<'_>, scope: Option<&Scope>) -> Result<
     Ok(())
 }
 
-pub(super) async fn load(tx: &Transaction<'_>, scope: Option<&Scope>) -> Result<Rows> {
+pub(super) enum ReadScope<'a> {
+    Stream(&'a str),
+    Manifest(&'a str),
+    Operations { objects: &'a [String] },
+}
+
+pub(super) async fn read_rows(tx: &Transaction<'_>, scope: ReadScope<'_>) -> Result<Rows> {
     let data = match scope {
-        Some(scope) => tx.query("SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE \
-            (kind=1 AND owner=ANY($1)) OR (kind=2 AND owner=ANY($2)) OR (kind=0 AND owner='' AND field='clock')",
-            &[&scope.streams, &scope.objects]).await?,
-        None => tx.query("SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE kind < 3", &[]).await?,
+        ReadScope::Stream(name) => tx.query(
+            "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
+             (kind=1 AND owner=$1 AND field NOT LIKE 'd:%') OR (kind=0 AND owner='' AND field='clock')",
+            &[&name]).await?,
+        ReadScope::Manifest(name) => tx.query(
+            "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=$1 AND field='0'",
+            &[&name]).await?,
+        ReadScope::Operations { objects } => tx.query(
+            "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
+             kind=0 OR (kind=1 AND field NOT LIKE 'd:%')
+             OR (kind=2 AND owner=ANY($1) AND field='object')",
+            &[&objects]).await?,
     };
     Ok(rows(data))
+}
+
+pub(super) async fn write_rows(
+    tx: &Transaction<'_>,
+    scope: Option<&Scope>,
+    command: &Command,
+) -> Result<Rows> {
+    let Some(scope) = scope else {
+        return Ok(rows(
+            tx.query(
+                "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE kind < 3",
+                &[],
+            )
+            .await?,
+        ));
+    };
+    let mut data = rows(
+        tx.query(
+            "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
+        (kind=1 AND owner=ANY($1) AND field NOT LIKE 'd:%' AND field<>'h:quota')
+        OR (kind=2 AND owner=ANY($2)) OR (kind=0 AND owner='' AND field='clock')",
+            &[&scope.streams, &scope.objects],
+        )
+        .await?,
+    );
+    if let Command::Commit { parts, .. } = command {
+        commit_receipts(tx, &mut data, parts).await?;
+    }
+    Ok(data)
+}
+
+fn receipt_field(key: &str) -> Result<String> {
+    Ok(format!("d:{}", serde_json::to_string(key)?))
+}
+
+// Called after locking every source and destination. A group can insert at most one
+// receipt per part. Near the limit the state machine needs the complete expiry order.
+async fn commit_receipts(tx: &Transaction<'_>, data: &mut Rows, parts: &[Part]) -> Result<()> {
+    let mut keys = BTreeSet::new();
+    for part in parts {
+        if let Some(key) = &part.idem {
+            keys.insert((&part.stream, receipt_field(key)?));
+        }
+        if let Some(relay) = &part.relay {
+            keys.insert((&part.stream, receipt_field(&relay_key(&relay.batch_id))?));
+        }
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let (owners, fields): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
+    let threshold = MAX_STREAM_DEDUP_ENTRIES.saturating_sub(parts.len()) as i64;
+    let near_limit: Vec<String> = tx
+        .query(
+            "SELECT owner FROM rustflux_catalog_v1
+        WHERE kind=1 AND owner=ANY($1) AND field LIKE 'd:%' GROUP BY owner HAVING count(*) >= $2",
+            &[&owners, &threshold],
+        )
+        .await?
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    if !near_limit.is_empty() {
+        data.extend(rows(
+            tx.query(
+                "SELECT kind,owner,field,body FROM rustflux_catalog_v1
+            WHERE kind=1 AND owner=ANY($1) AND (field LIKE 'd:%' OR field='h:quota')",
+                &[&near_limit],
+            )
+            .await?,
+        ));
+    }
+    data.extend(rows(
+        tx.query(
+            "SELECT kind,owner,field,body FROM unnest($1::text[],$2::text[]) k(n,f)
+        JOIN rustflux_catalog_v1 ON kind=1 AND owner=k.n AND field=k.f",
+            &[&owners, &fields],
+        )
+        .await?,
+    ));
+    Ok(())
 }
 
 pub(super) fn rows(data: Vec<Row>) -> Rows {
@@ -86,7 +181,7 @@ pub(super) fn rows(data: Vec<Row>) -> Rows {
 pub(super) async fn admission(tx: &Transaction<'_>, name: &str, key: Option<&str>) -> Result<Rows> {
     let mut fields = vec!["0".to_owned(), "time".to_owned(), "h:quota".to_owned()];
     if let Some(key) = key {
-        fields.push(format!("d:{}", serde_json::to_string(key)?));
+        fields.push(receipt_field(key)?);
     }
     let mut data = rows(
         tx.query(
@@ -97,7 +192,9 @@ pub(super) async fn admission(tx: &Transaction<'_>, name: &str, key: Option<&str
         .await?,
     );
     if key.is_some()
-        && data.contains_key(&(1, name.to_owned(), "h:quota".into()))
+        && data
+            .get(&(1, name.to_owned(), "h:quota".into()))
+            .is_some_and(|hint| hint == b"true")
         && !data.contains_key(&(1, name.to_owned(), fields.last().unwrap().clone()))
     {
         data.extend(rows(
@@ -110,6 +207,19 @@ pub(super) async fn admission(tx: &Transaction<'_>, name: &str, key: Option<&str
         ));
     }
     Ok(data)
+}
+
+// Old catalogs record only a boolean marker. Admission loads their receipts until
+// the next full mutation replaces it with the first available deadline (or null).
+pub(super) fn quota_blocks(rows: &Rows, name: &str, key: Option<&str>, now: u64) -> Result<bool> {
+    let Some(key) = key else { return Ok(false) };
+    let Some(hint) = rows.get(&(1, name.to_owned(), "h:quota".into())) else {
+        return Ok(false);
+    };
+    if hint == b"true" || rows.contains_key(&(1, name.to_owned(), receipt_field(key)?)) {
+        return Ok(false);
+    }
+    Ok(serde_json::from_slice::<Option<u64>>(hint)?.is_none_or(|at| at > now))
 }
 
 pub(super) async fn save(tx: &Transaction<'_>, old: &Rows, new: Rows, scoped: bool) -> Result<()> {

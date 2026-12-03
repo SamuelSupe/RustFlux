@@ -2,6 +2,8 @@ use super::*;
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
 
+pub(crate) use super::expiry::MAX_STREAM_DEDUP_ENTRIES;
+
 pub(crate) const GLOBAL: i16 = 0;
 pub(crate) const STREAM: i16 = 1;
 pub(crate) const OBJECT: i16 = 2;
@@ -261,14 +263,19 @@ impl Catalog {
                 ),
                 ("h:checkpoint", stream.checkpoint_due(u64::MAX)),
                 ("h:manifest", pending.contains(&name)),
-                (
-                    "h:quota",
-                    stream.dedup.len() >= expiry::MAX_STREAM_DEDUP_ENTRIES,
-                ),
             ] {
                 if present {
                     put(&mut rows, STREAM, &name, key, &true)?;
                 }
+            }
+            if stream.dedup.len() >= MAX_STREAM_DEDUP_ENTRIES {
+                put(
+                    &mut rows,
+                    STREAM,
+                    &name,
+                    "h:quota",
+                    &stream.dedup_slot_deadline(),
+                )?;
             }
             for (key, receipt) in std::mem::take(&mut stream.dedup) {
                 put(
