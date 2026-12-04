@@ -1,0 +1,59 @@
+# HTTP and SQL reference
+
+[English README](../README.md) · [中文手册](../README.zh-CN.md) · [Operations](operations.md)
+
+Use the ingest bearer token for public writes and the admin bearer token for configuration, status, and recovery. For Internet-facing deployments, terminate TLS at a gateway. Keep internal routes and control credentials on the private network.
+
+## Endpoints
+
+| Method and path | Purpose |
+| --- | --- |
+| `PUT /v1/pipelines/{id}` | Create or update a pipeline and its same-named stream. Set `shards` to 1–1024 when creating the pipeline. Pending inputs retain their original compute and delivery settings. |
+| `POST /v1/streams/{id}/ingest` | Submit a batch. Supply `X-Partition-Key` for stable routing and `X-Idempotency-Key` for retries. |
+| `GET /v1/streams/{id}/status` | Read the high watermark, independent raw and compute cursors, lag, job and window state, failures, and latest checkpoint. |
+| `POST /v1/pipelines/{id}/rescale` | Submit a new `parallelism`. Read `compute_parallelism` to see the effective compute parallelism after in-flight leases finish. |
+| `POST /v1/streams/{id}/watermark` | Advance the stream's explicit event-time frontier with `{"event_time_ms":1000}`. |
+| `POST /v1/streams/{id}/compute-failures/{shard}/{failure_id}` | Retry a failed batch or window with a compatible configuration, or quarantine it. |
+| `GET /v1/streams/{id}/quarantine/{failure_id}` | Inspect the preserved input references and failure metadata. |
+| `POST /v1/streams/{id}/delivery-failures/{lane}/{shard}/{failure_id}/reroute` | Redirect supported pending deliveries. |
+| `POST /v1/streams/{id}/restore` | In restore mode, import a final suspension manifest using its `epoch` and `sha256` byte array. |
+
+## Intake and delivery guarantees
+
+- Intake supports `application/x-ndjson`, Arrow IPC Stream, and [Protobuf Batch](../proto/ingest.proto). Both encoded and decoded requests are capped at 16 MiB, with at most 100,000 records per batch. Apply Arrow compression to the HTTP body with `Content-Encoding`.
+- `202` means RustFlux has written the WAL object and committed the batch, its sequence range, and its receipt. Sequence numbers start at 1, and `seq_end` includes the last record. Consumption follows commit order within each shard.
+- Each stream retains up to 262,144 idempotency keys for one hour. Replays keep the original expiry. A changed request under a retained key returns `409`. At capacity, new keys return `429` until entries expire. Admission and backlog limits also return `429` with `Retry-After: 1`. `413` indicates an oversized request. Reuse the original key when retrying a connection failure or `503`.
+- Configuration updates apply to incoming batches. `X-Schema-Version` is a forwarded label. The pipeline revision at commit determines the compute schema.
+
+| Sink | Configuration | Semantics |
+| --- | --- | --- |
+| S3-compatible object storage | `{"type":"object","prefix":"results"}` | Conditional PUT at a stable key reuses the same output object on retry. |
+| External HTTP | `{"type":"http","url":"https://receiver.example/ingest"}` | Retries use a stable `Idempotency-Key`. Computed results reuse bytes from a durable S3 outbox. Return 2xx after persisting and deduplicating the delivery. |
+| Built-in Inbox | `{"type":"inbox","name":"results"}` | Writes to `inbox/results/<sha256(Idempotency-Key)>`. An identical replay returns 204, a conflicting payload returns 409. Visibility is defined by the object stored in the Inbox. Configure `RUSTFLUX_INGEST_URL` for split deployments. |
+| Stream relay | `{"type":"stream","stream":"join","input":"labels"}` | Raw lane only. Configure the target and its named input first. The source advances after the target's durable 202 and must supply `X-Partition-Key`. |
+
+## SQL and windows
+
+Set `compute.schema` to an Arrow Schema serialized as JSON. The [example pipeline](../examples/logs.json) runs SQL per batch. With `window_ms` set to 100 ms–24 h, SQL runs when a tumbling window is ready. An acknowledged compute cursor can coexist with open windows because RustFlux checkpoints their inputs before advancing the cursor.
+
+- `event_time: true` uses `X-Event-Time-Ms` for each batch. The upstream producer advances the watermark after accounting for all inputs and shards. Windows close when the watermark reaches the window end and staged input is complete. New writes behind the watermark receive `409`. A valid replay of an accepted batch still returns its receipt.
+- `inputs` registers up to eight named inputs. Send `X-Input-Source` to choose one. Co-locate related inputs by partition key for shard-local joins. `global_window: true` gathers inputs from all shards at close under a single lease. A global window shares a limit of 32 MiB of input, 100,000 records, and 512 batches. Event-time targets receive direct ingestion.
+- `stages` registers up to 16 ordered read-only SQL views. For a shard-local single-input window, `incremental.partial_sql` and `incremental.merge_sql` maintain Arrow state. Keep their output columns and types aligned. The final SQL then reads the merged state as `input`.
+- `window_budget` limits open windows and retained input bytes across the whole stream. The defaults are 1,024 windows and 256 MiB. A window retains its budget through input checkpointing until output acknowledgement or quarantine. `max_state_bytes` independently limits an incremental state generation. Check `window_usage`, `compute_blocked`, and `open_windows` in the status API.
+- Window state and manifests are persisted in the object store. PostgreSQL binds references to published state and maintains the latest acknowledged cursors.
+
+## Repair or reroute a delivery
+
+For a SQL failure, read `compute_failures` from status. Update the pipeline, then submit `{"action":"retry","revision":2}` with the resulting revision for the failure ID. Schema, window mode, and sink must remain compatible. Incremental retries must preserve state shape and aggregation semantics. Submit `{"action":"isolate"}` to preserve the bad input and unblock its compute shard. Quarantine is inspectable through the API and retains referenced data beyond routine garbage collection.
+
+To replace a failed sink, update the pipeline for incoming batches first and then use the reroute endpoint with the lane, shard, and failure ID from `delivery_failures`.
+
+```json
+{
+  "scope": {"type": "batches", "seq_start": 101, "seq_end": 150},
+  "sink": {"type": "http", "url": "https://receiver.example/ingest"},
+  "accept_duplicate_risk": true
+}
+```
+
+For a window use `{"type":"window","key":"<window-key>"}`. Active leases cause `409` until they finish or expire. Computed deliveries can be rerouted when the original sink uses the outbox. The same delivery may already be visible at the old receiver. Cross-destination deduplication requires shared state across receivers.

@@ -1,0 +1,63 @@
+# Operator guide
+
+[English README](../README.md) · [中文手册](../README.zh-CN.md) · [HTTP and SQL reference](reference.md)
+
+## Production topology
+
+Run `control`, `ingest`, `raw`, and `compute` separately. For local development, `all` runs all four together. Each installation uses a dedicated PostgreSQL database and S3 namespace. Data-plane apps use `RUSTFLUX_CONTROL_URLS` to reach one or more control endpoints. Only control apps need the PostgreSQL credentials.
+
+| Component | Deployment requirements |
+| --- | --- |
+| PostgreSQL | Point `RUSTFLUX_POSTGRES_URL` at a writable primary with `fsync=on` and synchronous replicas. Use `sslmode=require` with trusted CA certificates. Provision database and schema ownership for the catalog, indexes, and sequences. Give each control process room for up to 16 database connections. |
+| Connection routing | Connect directly or through a session-preserving proxy. A PostgreSQL session lock elects the replica that runs timers, manifest publication, and garbage collection. |
+| Object storage | Use a bucket with strong read/write consistency, conditional PUT, and Range GET. Lifecycle rules must retain referenced WAL, checkpoints, outbox, and quarantine objects. Give all roles the required access to the dedicated prefix. |
+| Network and secrets | Terminate public TLS at the gateway. Keep the admin and internal routes private. Use distinct ingest, admin, and internal tokens. Provide a dedicated metrics token if scraping is delegated. |
+| Availability | Configure PostgreSQL replication, primary fencing, promotion, and backups outside RustFlux. Promote a server that contains every acknowledged transaction. A blocked synchronous commit can delay intake. Use `RUSTFLUX_PG_ALLOW_STANDALONE=1` only for single-node development. |
+
+Use [the Kubernetes manifests](../deploy/kustomization.yaml) as a starting point. Replace the example image with a build from the [Dockerfile](../Dockerfile), and create namespace Secrets before running `kubectl apply -k deploy`.
+
+| Secret | Keys |
+| --- | --- |
+| `rustflux-storage` | `RUSTFLUX_S3_BUCKET`, `RUSTFLUX_S3_ROOT`, and the S3 endpoint, region, and credentials for your deployment |
+| `rustflux-internal` | `RUSTFLUX_INTERNAL_TOKEN` |
+| `rustflux-api` | `RUSTFLUX_TOKEN`, `RUSTFLUX_ADMIN_TOKEN` |
+| `rustflux-postgres` | `url` |
+| `rustflux-metrics` | `token` |
+
+## Scaling and observability
+
+The `/healthz` endpoint reports process health. Control replicas use `/readyz` to check the database connection and durability configuration. Scrape `/_metrics` with `RUSTFLUX_METRICS_TOKEN` or the internal token when the dedicated token is absent. `rustflux_maintenance_leader` identifies the control replica holding the maintenance session lock.
+
+Apply the [KEDA examples](../deploy/keda.yaml) to scale raw and compute pools independently. Set the Prometheus address and scrape label used by the scaler query. Each pool follows `rustflux_worker_demand` for its lane and can reach zero. A `warm` deployment optionally retains ready DataFusion slots. When using the [Warm Pool example](../deploy/warm.yaml), its replicas share capacity across streams.
+
+Set `idle_suspend_ms` to let an inactive job suspend after draining both lanes and publishing a final manifest. New writes, ready processing-time timers, and newly eligible event-time windows can wake a job. The status API reports both cursors, pending batches, window usage, recent wake events, and target slots. Use the [Prometheus window rules](../deploy/window-alerts.yaml) to track window quotas and watermark stalls.
+
+Batch admission and routine garbage collection use indexed receipt counts, deadlines, and references. The first upgrade from an older PG catalog backfills those fields under an exclusive catalog lock. Plan for write stalls and extra database and replica WAL space during that migration. Worker claims and acknowledgements still share a database-wide transaction gate. A hot stream with deep backlog can extend the lock hold, and taking a final suspension checkpoint reads that stream's live receipts.
+
+## Backups and recovery
+
+Back up PostgreSQL and the corresponding object data. Control process restarts read the latest committed PostgreSQL metadata and continue from its leases, WAL references, and cursors. Regular computation manifests describe a consistent checkpoint. To recover a whole stream into a fresh database, use a **final suspension manifest** with both lanes drained.
+
+1. Freeze ingress and configuration changes, and allow outstanding deliveries and internal relays to finish. Enable `idle_suspend_ms` for the streams being exported. Verify each stream is `suspended`, its raw and compute cursors match its high watermark, and its published checkpoint epoch matches the suspended epoch. Save the checkpoint SHA-256 and all objects it references.
+2. Stop the original installation before reusing its S3 namespace, or copy the recovery artifacts into an isolated prefix. Start control and ingest with an empty PostgreSQL database and `RUSTFLUX_RESTORE_MODE=1`. This disables orphan sweeping during restoration.
+3. Restore relay targets before their sources. On `POST /v1/streams/{id}/restore`, send the manifest `epoch` and `sha256` as a 32-element array of integers. Repeat the same request to resume an interrupted upload or recheck a completed restore.
+4. Confirm the high watermark, both cursors, window and watermark state, and retained idempotency receipts. Restart in normal mode and then reopen ingress.
+
+### Migrating from OpenRaft
+
+The last OpenRaft version is preserved under `archive/openraft-final`. Follow the final suspension manifest procedure above. Keep the old local databases, snapshots, and object namespace backup together for old-version recovery. When migrating the old Kubernetes example, disable autoscaling and scale the old StatefulSet and data plane to zero, retain its PVCs, and replace the old headless Service with the PG deployment's Service. The old backups represent the pre-cutover point. Once PG accepts new input, those commits must be accounted for before attempting a rollback.
+
+## Integration tests
+
+Tests use isolated databases and randomized S3 prefixes and launch local child processes, including restart and forced termination cases. Use a dedicated test bucket and a PostgreSQL role with `CREATEDB`. Ensure `psql` is on `PATH`. A local standalone PostgreSQL server needs `RUSTFLUX_PG_ALLOW_STANDALONE=1`. For a durability check, use PostgreSQL with a synchronous standby and leave the standalone flag unset.
+
+```sh
+RUSTFLUX_TEST_PG_URL='postgresql://test@127.0.0.1/postgres?sslmode=disable' \
+RUSTFLUX_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
+RUSTFLUX_TEST_S3_BUCKET=rustflux-test \
+RUSTFLUX_TEST_S3_ACCESS_KEY='<access-key>' \
+RUSTFLUX_TEST_S3_SECRET_KEY='<secret-key>' \
+cargo test --release --locked --test cluster -- --ignored
+```
+
+Set `RUSTFLUX_TEST_BINARY` to an absolute path to pin the executable under test. The GitHub Actions workflow runs formatting, Clippy, and tests that need no running storage services.

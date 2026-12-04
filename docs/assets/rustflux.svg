@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="248" viewBox="0 0 1120 248" role="img" aria-labelledby="title">
+  <title id="title">RustFlux streaming engine</title>
+  <rect x="1" y="1" width="1118" height="246" rx="22" fill="#181C23" stroke="#39404E" stroke-width="2"/>
+  <g fill="none" stroke="#333B49">
+    <path d="M642 0v248M692 0v248M742 0v248M792 0v248M842 0v248M892 0v248M942 0v248M992 0v248M1042 0v248"/>
+    <path d="M642 24h460M642 74h460M642 124h460M642 174h460M642 224h460"/>
+  </g>
+  <g stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <path d="M666 124h132l45-50h167M798 124l45 50h167" stroke="#14161B" stroke-width="14"/>
+    <path d="M666 124h132" stroke="#FFB68A" stroke-width="5"/>
+    <path d="M798 124l45-50h167" stroke="#8ED8C4" stroke-width="5"/>
+    <path d="M798 124l45 50h167" stroke="#A4BFF8" stroke-width="5"/>
+    <circle cx="798" cy="124" r="7" fill="#FFB68A" stroke="#181C23" stroke-width="3"/>
+    <rect x="1011" y="63" width="36" height="22" rx="4" fill="#263C3B" stroke="#8ED8C4" stroke-width="2"/>
+    <rect x="1011" y="163" width="36" height="22" rx="4" fill="#2B3856" stroke="#A4BFF8" stroke-width="2"/>
+  </g>
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, sans-serif">
+    <text x="58" y="119" fill="#FAF7F3" font-size="76" font-weight="750" letter-spacing="-4">Rust<tspan fill="#FFB68A">Flux</tspan></text>
+    <text x="62" y="171" fill="#C9CFDA" font-size="24" font-weight="500">Serverless streaming for logs and events</text>
+  </g>
+</svg>

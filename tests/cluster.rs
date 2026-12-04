@@ -444,9 +444,10 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
     let due = staged.next_fire_ts.context("window has no timer")?;
     assert!(control_plane::now_ms() < due);
     drop(cluster[first_leader].take());
-    let new_leader = eventually("another control replica acquires the maintenance lock", || async {
-        Ok(Some(leader(&http, control_addrs).await?.0))
-    })
+    let new_leader = eventually(
+        "another control replica acquires the maintenance lock",
+        || async { Ok(Some(leader(&http, control_addrs).await?.0)) },
+    )
     .await?;
     assert_ne!(new_leader, first_leader);
     cluster[first_leader] = Some(start_control(first_leader)?);

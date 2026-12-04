@@ -1,0 +1,22 @@
+{
+  "shards": 4,
+  "parallelism": 2,
+  "raw": { "type": "object", "prefix": "raw" },
+  "compute": {
+    "sink": { "type": "object", "prefix": "aggregates" },
+    "schema": {
+      "fields": [
+        {
+          "name": "value",
+          "data_type": "Int64",
+          "nullable": false,
+          "dict_id": 0,
+          "dict_is_ordered": false,
+          "metadata": {}
+        }
+      ],
+      "metadata": {}
+    },
+    "sql": "SELECT count(*) AS events, sum(value) AS total FROM input"
+  }
+}
