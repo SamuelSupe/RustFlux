@@ -36,9 +36,10 @@ const GROUP_IDLE: Duration = Duration::from_millis(20);
 const GROUP_BUSY_IDLE: Duration = Duration::from_millis(70);
 const HOT_SHARD_REQUESTS: usize = 16;
 const GROUP_REQUESTS: usize = 64;
-const UPLOADS: usize = 4;
+const DEFAULT_UPLOADS: usize = 8;
 const DEFAULT_INGEST_CONCURRENCY: usize = 256;
 const PIPELINE_CACHE_TTL: Duration = Duration::from_millis(500);
+const MAX_CACHED_PIPELINES: usize = 4096;
 
 #[derive(Clone)]
 pub struct Ingest {
@@ -59,6 +60,7 @@ struct CachedPipeline {
     config: PipelineView,
     compute_schema: Option<SchemaRef>,
     named_schemas: HashMap<String, SchemaRef>,
+    routed_schema_raw: Option<serde_json::Value>,
     routed_schema: Option<SchemaRef>,
     fetched_at: Instant,
 }
@@ -78,6 +80,7 @@ impl CachedPipeline {
             config,
             compute_schema,
             named_schemas,
+            routed_schema_raw: routed.cloned(),
             routed_schema,
             fetched_at: Instant::now(),
         })
@@ -129,6 +132,7 @@ pub struct Batcher {
     rx: mpsc::Receiver<Queued>,
     control: Client,
     store: Operator,
+    uploads: usize,
 }
 
 struct Queued {
@@ -146,6 +150,11 @@ impl Ingest {
             .and_then(|value| value.parse::<usize>().ok())
             .filter(|&n| (1..=2048).contains(&n))
             .unwrap_or(DEFAULT_INGEST_CONCURRENCY);
+        let uploads = std::env::var("RUSTFLUX_INGEST_UPLOADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|&n| (1..=64).contains(&n))
+            .unwrap_or(DEFAULT_UPLOADS);
         let (tx, rx) = mpsc::channel(concurrency.max(128));
         let round_robin = u64::from_le_bytes(
             Uuid::now_v7().as_bytes()[8..]
@@ -160,7 +169,12 @@ impl Ingest {
                 round_robin: Arc::new(AtomicU64::new(round_robin)),
                 cache: Arc::new(RwLock::new(IngestCache::default())),
             },
-            Batcher { rx, control, store },
+            Batcher {
+                rx,
+                control,
+                store,
+                uploads,
+            },
         )
     }
 
@@ -189,7 +203,7 @@ impl Ingest {
             if let Some(existing) = cache.pipelines.get_mut(stream)
                 && existing.config.revision == config.revision
                 && existing.config.pipeline == config.pipeline
-                && existing.routed_schema.is_some() == routed.is_some()
+                && existing.routed_schema_raw.as_ref() == routed
             {
                 existing.fetched_at = Instant::now();
                 return Ok(existing.clone());
@@ -197,6 +211,14 @@ impl Ingest {
         }
         let parsed = CachedPipeline::build(config, routed)?;
         let mut cache = self.cache.write().expect("ingest cache write lock");
+        if cache.pipelines.len() >= MAX_CACHED_PIPELINES {
+            cache
+                .pipelines
+                .retain(|_, entry| entry.fetched_at.elapsed() < PIPELINE_CACHE_TTL);
+            if cache.pipelines.len() >= MAX_CACHED_PIPELINES {
+                cache.pipelines.clear();
+            }
+        }
         cache.pipelines.insert(stream.to_owned(), parsed.clone());
         Ok(parsed)
     }
@@ -291,7 +313,30 @@ pub async fn handle(
     let partition_key = partition.clone();
     let schema_label = schema_version.clone();
     let input_source = source.clone();
-    let (body, payload_sha256, digest, capacity, request_slot) =
+    let prefetched_entry = idem
+        .is_none()
+        .then(|| ingest.cached_pipeline(&stream))
+        .flatten();
+    let prefetched_schema = prefetched_entry.as_ref().map(|entry| {
+        let routes = entry
+            .config
+            .pipeline
+            .raw
+            .as_ref()
+            .and_then(Sink::stream_input)
+            .is_some();
+        entry.schema_for(
+            source.as_deref(),
+            partition.is_some(),
+            event_time_ms.is_some(),
+            routes,
+        )
+    });
+    let fused_schema = match &prefetched_schema {
+        Some(Ok(schema)) => Some(schema.clone()),
+        _ => None,
+    };
+    let (body, payload_sha256, digest, capacity, request_slot, fused_count) =
         tokio::task::spawn_blocking(move || {
             let body = match payload::decompress(&body, &encoding)
                 .map_err(|err| ApiError::invalid(err.to_string()))?
@@ -305,7 +350,7 @@ pub async fn handle(
             let capacity = queue
                 .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
                 .map_err(|_| ApiError::busy())?;
-            let payload_sha256: [u8; 32] = Sha256::digest(&body).into();
+            let mut payload_hash = Sha256::new();
             let mut hash = Sha256::new();
             if let Some(time) = event_time_ms {
                 hash.update(b"rustflux-event-time-v1\0");
@@ -325,13 +370,24 @@ pub async fn handle(
                 hash.update((value.len() as u64).to_le_bytes());
                 hash.update(value);
             }
-            hash.update(&body);
+            // Feed both SHA-256 hashers in cache-sized chunks so large payloads stay L1/L2 resident.
+            for chunk in body.chunks(16 * 1024) {
+                payload_hash.update(chunk);
+                hash.update(chunk);
+            }
+            let payload_sha256: [u8; 32] = payload_hash.finalize().into();
+            let digest: [u8; 32] = hash.finalize().into();
+            let fused_count = fused_schema.map(|schema| {
+                payload::count(&body, &media, schema)
+                    .map_err(|err| ApiError::invalid(err.to_string()))
+            });
             Ok::<_, ApiError>((
                 body,
                 payload_sha256,
-                hash.finalize().into(),
+                digest,
                 capacity,
                 request_slot,
+                fused_count,
             ))
         })
         .await
@@ -340,108 +396,152 @@ pub async fn handle(
     let mut capacity = Some(capacity);
     let mut request_slot = Some(request_slot);
     let mut cached_only = idem.is_none();
-    let mut rejected_revision = None;
-    for attempt in 0..2 {
-        let (entry, from_cache) =
-            if cached_only && let Some(cached) = ingest.cached_pipeline(&stream) {
-                (cached, true)
-            } else {
-                let entry = match api
-                    .control
-                    .request(ControlRequest::Admit {
-                        stream: stream.clone(),
-                        key: idem.clone(),
-                        digest,
-                    })
-                    .await
-                    .map_err(ApiError::unavailable)?
-                {
-                    ResponseBody::Admit(result) => match result? {
-                        Admission::Duplicate(receipt) => {
-                            return Ok((StatusCode::ACCEPTED, Json(receipt)));
-                        }
-                        Admission::Pipeline(config) => ingest
-                            .update_pipeline(&stream, *config, None)
-                            .map_err(ApiError::unavailable)?,
-                        Admission::Routed { config, schema } => ingest
-                            .update_pipeline(&stream, *config, Some(&schema))
-                            .map_err(ApiError::unavailable)?,
-                    },
-                    _ => {
-                        return Err(ApiError::unavailable(anyhow!(
-                            "unexpected admission response"
-                        )));
-                    }
-                };
-                (entry, false)
-            };
-        let config = &entry.config;
-        if let Some((revision, error)) = rejected_revision.take()
-            && revision == config.revision
-        {
-            return Err(error);
+    let mut rejected_revision: Option<(u64, Option<serde_json::Value>, ApiError)> = None;
+    let mut prevalidated = match (prefetched_entry, prefetched_schema, fused_count) {
+        (Some(entry), Some(Ok(_)), Some(Ok(records))) => Some((entry, records)),
+        (Some(entry), Some(Ok(_)), Some(Err(error))) => {
+            rejected_revision = Some((entry.config.revision, entry.routed_schema_raw, error));
+            cached_only = false;
+            None
         }
+        (Some(entry), Some(Err(error)), None) => {
+            rejected_revision = Some((entry.config.revision, entry.routed_schema_raw, error));
+            cached_only = false;
+            None
+        }
+        _ => None,
+    };
+    for attempt in 0..2 {
+        let (entry, pre_records) = if let Some((entry, records)) = prevalidated.take() {
+            (entry, Some(records))
+        } else {
+            let (entry, from_cache) =
+                if cached_only && let Some(cached) = ingest.cached_pipeline(&stream) {
+                    (cached, true)
+                } else {
+                    let entry = match api
+                        .control
+                        .request(ControlRequest::Admit {
+                            stream: stream.clone(),
+                            key: idem.clone(),
+                            digest,
+                        })
+                        .await
+                        .map_err(ApiError::unavailable)?
+                    {
+                        ResponseBody::Admit(result) => match result? {
+                            Admission::Duplicate(receipt) => {
+                                return Ok((StatusCode::ACCEPTED, Json(receipt)));
+                            }
+                            Admission::Pipeline(config) => ingest
+                                .update_pipeline(&stream, *config, None)
+                                .map_err(ApiError::unavailable)?,
+                            Admission::Routed { config, schema } => ingest
+                                .update_pipeline(&stream, *config, Some(&schema))
+                                .map_err(ApiError::unavailable)?,
+                        },
+                        _ => {
+                            return Err(ApiError::unavailable(anyhow!(
+                                "unexpected admission response"
+                            )));
+                        }
+                    };
+                    (entry, false)
+                };
+            if let Some((revision, routed_raw, error)) = rejected_revision.take()
+                && revision == entry.config.revision
+                && routed_raw == entry.routed_schema_raw
+            {
+                return Err(error);
+            }
+            let routes = entry
+                .config
+                .pipeline
+                .raw
+                .as_ref()
+                .and_then(Sink::stream_input)
+                .is_some();
+            let validated = match entry.schema_for(
+                source.as_deref(),
+                partition.is_some(),
+                event_time_ms.is_some(),
+                routes,
+            ) {
+                Ok(schema) => {
+                    let held_capacity = match capacity.take() {
+                        Some(permit) => permit,
+                        None => ingest
+                            .queue_kib
+                            .clone()
+                            .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
+                            .map_err(|_| ApiError::busy())?,
+                    };
+                    let held_slot = match request_slot.take() {
+                        Some(permit) => permit,
+                        None => ingest
+                            .bodies
+                            .clone()
+                            .try_acquire_owned()
+                            .map_err(|_| ApiError::busy())?,
+                    };
+                    let body = body.clone();
+                    let kind = kind.clone();
+                    // Retain both permits while decoding, even if the HTTP request is canceled.
+                    let (records, held_capacity, held_slot) =
+                        tokio::task::spawn_blocking(move || {
+                            (
+                                payload::count(&body, &kind, schema),
+                                held_capacity,
+                                held_slot,
+                            )
+                        })
+                        .await
+                        .map_err(|err| ApiError::unavailable(err.into()))?;
+                    capacity = Some(held_capacity);
+                    request_slot = Some(held_slot);
+                    match records {
+                        Ok(records) => Ok(records),
+                        Err(err) => Err(ApiError::invalid(err.to_string())),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            let records = match validated {
+                Ok(records) => records,
+                Err(error) if from_cache => {
+                    rejected_revision =
+                        Some((entry.config.revision, entry.routed_schema_raw, error));
+                    cached_only = false;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            (entry, Some(records))
+        };
+        let records = pre_records.expect("validated record count");
+        let held_capacity = match capacity.take() {
+            Some(permit) => permit,
+            None => ingest
+                .queue_kib
+                .clone()
+                .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
+                .map_err(|_| ApiError::busy())?,
+        };
+        let held_slot = match request_slot.take() {
+            Some(permit) => permit,
+            None => ingest
+                .bodies
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| ApiError::busy())?,
+        };
+        let config = &entry.config;
         let routes = config
             .pipeline
             .raw
             .as_ref()
             .and_then(Sink::stream_input)
             .is_some();
-        let validated = match entry.schema_for(
-            source.as_deref(),
-            partition.is_some(),
-            event_time_ms.is_some(),
-            routes,
-        ) {
-            Ok(schema) => {
-                let held_capacity = match capacity.take() {
-                    Some(permit) => permit,
-                    None => ingest
-                        .queue_kib
-                        .clone()
-                        .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
-                        .map_err(|_| ApiError::busy())?,
-                };
-                let held_slot = match request_slot.take() {
-                    Some(permit) => permit,
-                    None => ingest
-                        .bodies
-                        .clone()
-                        .try_acquire_owned()
-                        .map_err(|_| ApiError::busy())?,
-                };
-                let body = body.clone();
-                let kind = kind.clone();
-                // Retain both permits while decoding, even if the HTTP request is canceled.
-                let (records, held_capacity, held_slot) = tokio::task::spawn_blocking(move || {
-                    (
-                        payload::count(&body, &kind, schema),
-                        held_capacity,
-                        held_slot,
-                    )
-                })
-                .await
-                .map_err(|err| ApiError::unavailable(err.into()))?;
-                match records {
-                    Ok(records) => Ok((records, held_capacity, held_slot)),
-                    Err(err) => {
-                        capacity = Some(held_capacity);
-                        request_slot = Some(held_slot);
-                        Err(ApiError::invalid(err.to_string()))
-                    }
-                }
-            }
-            Err(error) => Err(error),
-        };
-        let (records, held_capacity, held_slot) = match validated {
-            Ok(valid) => valid,
-            Err(error) if from_cache => {
-                rejected_revision = Some((config.revision, error));
-                cached_only = false;
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
         let shard_key = partition.as_ref().map_or_else(
             || ingest.round_robin.fetch_add(1, Ordering::Relaxed),
             |key| {
@@ -547,7 +647,7 @@ impl Batcher {
                 GROUP_IDLE
             };
             last_received = Some(received);
-            while uploads.len() >= UPLOADS {
+            while uploads.len() >= self.uploads {
                 join_upload(uploads.join_next().await);
             }
             let mut bytes = first.body.len();
@@ -585,7 +685,7 @@ impl Batcher {
                     .push(item);
             }
             for (_, stream_group) in by_stream {
-                while uploads.len() >= UPLOADS {
+                while uploads.len() >= self.uploads {
                     join_upload(uploads.join_next().await);
                 }
                 let store = self.store.clone();
@@ -657,7 +757,12 @@ type Packed = (
 );
 
 fn pack(group: Vec<Queued>) -> Result<Packed> {
-    let mut wal = Writer::new();
+    let estimated_bytes: usize = group
+        .iter()
+        .map(|q| q.body.len() / 2 + 256)
+        .sum::<usize>()
+        .min(MAX_PAYLOAD_BYTES);
+    let mut wal = Writer::with_capacity(estimated_bytes, group.len());
     let mut senders = Vec::with_capacity(group.len());
     let mut parts = Vec::with_capacity(group.len());
     for request in group {
@@ -748,5 +853,48 @@ mod tests {
         assert!(!has_hot_shard(group.iter().copied()));
         group.push(("b", 0));
         assert!(has_hot_shard(group.iter().copied()));
+    }
+
+    #[test]
+    fn routed_schema_change_refreshes_cached_pipeline_without_source_revision_bump() -> Result<()> {
+        let store = Operator::new(opendal::services::Memory::default())?.finish();
+        let control = Client::new(
+            reqwest::Client::new(),
+            vec!["http://127.0.0.1:1".into()],
+            "test-token-123456".into(),
+        );
+        let (ingest, _batcher) = Ingest::channel(control, store);
+        let config = PipelineView {
+            revision: 1,
+            pipeline: serde_json::from_value(serde_json::json!({
+                "shards": 1,
+                "parallelism": 1,
+                "raw": {"type": "stream", "stream": "dest", "input": "events"}
+            }))?,
+        };
+        let schema_v1 =
+            serde_json::to_value(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "v",
+                arrow_schema::DataType::Int64,
+                false,
+            )]))?;
+        let schema_v2 =
+            serde_json::to_value(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+                "v",
+                arrow_schema::DataType::Utf8,
+                false,
+            )]))?;
+
+        let first = ingest.update_pipeline("src", config.clone(), Some(&schema_v1))?;
+        assert_eq!(
+            first.routed_schema.as_ref().unwrap().field(0).data_type(),
+            &arrow_schema::DataType::Int64
+        );
+        let second = ingest.update_pipeline("src", config, Some(&schema_v2))?;
+        assert_eq!(
+            second.routed_schema.as_ref().unwrap().field(0).data_type(),
+            &arrow_schema::DataType::Utf8
+        );
+        Ok(())
     }
 }

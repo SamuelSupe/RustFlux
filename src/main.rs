@@ -81,6 +81,8 @@ async fn main() -> Result<()> {
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_millis(800))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Duration::from_secs(30))
         .build()?;
     let sink_http = ssrf::sink_client()?;
     let mut blocked_urls = urls.clone();

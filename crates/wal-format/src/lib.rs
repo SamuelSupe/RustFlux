@@ -46,13 +46,23 @@ pub struct IndexEntry {
 pub struct Writer {
     data: Vec<u8>,
     index: Vec<IndexEntry>,
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    scratch: Vec<u8>,
 }
 
 impl Writer {
     pub fn new() -> Self {
+        Self::with_capacity(0, 0)
+    }
+
+    pub fn with_capacity(data_bytes: usize, batches: usize) -> Self {
+        let mut data = Vec::with_capacity(MAGIC.len().saturating_add(data_bytes));
+        data.extend_from_slice(MAGIC);
         Self {
-            data: MAGIC.to_vec(),
-            index: Vec::new(),
+            data,
+            index: Vec::with_capacity(batches),
+            compressor: zstd::bulk::Compressor::new(1).ok(),
+            scratch: Vec::new(),
         }
     }
 
@@ -68,7 +78,16 @@ impl Writer {
         sha256: [u8; 32],
     ) -> Result<Frame> {
         let offset = self.data.len();
-        zstd::stream::copy_encode(payload, &mut self.data, 1)?;
+        if let Some(compressor) = &mut self.compressor {
+            let bound = zstd::zstd_safe::compress_bound(payload.len());
+            if self.scratch.len() < bound {
+                self.scratch.resize(bound, 0);
+            }
+            let written = compressor.compress_to_buffer(payload, &mut self.scratch[..bound])?;
+            self.data.extend_from_slice(&self.scratch[..written]);
+        } else {
+            zstd::stream::copy_encode(payload, &mut self.data, 1)?;
+        }
         let frame = Frame {
             offset: offset as u64,
             length: (self.data.len() - offset) as u64,
@@ -135,7 +154,12 @@ pub fn decode(frame: &Frame, compressed: &[u8]) -> Result<Vec<u8>> {
     );
     let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))?;
     decoder.window_log_max(24)?;
-    let mut payload = Vec::new();
+    // Cap upfront allocation using the compressed size so corrupt headers cannot force 16 MiB allocs.
+    let prealloc = compressed
+        .len()
+        .saturating_mul(4)
+        .min(frame.original_len as usize);
+    let mut payload = Vec::with_capacity(prealloc);
     decoder
         .take(frame.original_len + 1)
         .read_to_end(&mut payload)?;
@@ -185,6 +209,41 @@ mod tests {
             assert!(decode(&corrupted, range).is_err());
         }
         assert!(footer(&data[..data.len() - 1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn writer_reuses_compressor_across_varied_payload_sizes() -> Result<()> {
+        let small = b"{\"ok\":true}\n".to_vec();
+        let medium = vec![b'a'; 16 * 1024];
+        let large: Vec<u8> = (0..128 * 1024).map(|i| (i % 251) as u8).collect();
+        let payloads = [small.as_slice(), medium.as_slice(), large.as_slice()];
+        let mut writer = Writer::with_capacity(64 * 1024, payloads.len());
+        for (idx, payload) in payloads.iter().enumerate() {
+            writer.push(
+                BatchHeader {
+                    stream: "s".to_owned(),
+                    batch_id: idx.to_string(),
+                    shard: 0,
+                    records: 1,
+                    created_ms: idx as u64,
+                    content_type: NDJSON.to_owned(),
+                    schema_version: None,
+                    event_time_ms: None,
+                    source: None,
+                    partition: None,
+                },
+                payload,
+            )?;
+        }
+        let data = writer.finish()?;
+        let entries = footer(&data)?;
+        assert_eq!(entries.len(), payloads.len());
+        for (entry, expected) in entries.iter().zip(payloads) {
+            let start = entry.frame.offset as usize;
+            let end = start + entry.frame.length as usize;
+            assert_eq!(decode(&entry.frame, &data[start..end])?, expected);
+        }
         Ok(())
     }
 }

@@ -10,6 +10,12 @@ pub(crate) const OBJECT: i16 = 2;
 pub(crate) const RESTORE_CHUNK: i16 = 3;
 pub(crate) type Key = (i16, String, String);
 pub(crate) type Rows = BTreeMap<Key, Vec<u8>>;
+pub(crate) type RowRefs = BTreeMap<Key, (Vec<String>, Vec<String>)>;
+
+pub(crate) struct PackedRows {
+    pub(crate) rows: Rows,
+    pub(crate) refs: RowRefs,
+}
 
 // A completion can retire every batch in a lease. Retain the next one for the
 // lane's cursor and scheduling hints.
@@ -28,7 +34,7 @@ pub(crate) fn batch_shards(rows: &Rows) -> Result<Vec<(&str, i32)>> {
     let mut shards = Vec::new();
     for ((kind, name, field), bytes) in rows {
         if *kind == STREAM && field == "0" {
-            let header: Header = crate::snapshot_codec::read(bytes.as_slice())?;
+            let header: Header = crate::snapshot_codec::read(bytes)?;
             shards.extend(
                 header
                     .shards
@@ -75,6 +81,10 @@ impl Catalog {
     pub(crate) fn pg_retain_streams(&mut self, old: &mut Rows, names: &BTreeSet<String>) {
         self.streams.retain(|name, _| names.contains(name));
         old.retain(|(kind, name, _), _| *kind != STREAM || names.contains(name));
+    }
+
+    pub(crate) fn has_stream(&self, name: &str) -> bool {
+        self.streams.contains_key(name)
     }
 
     pub(crate) fn route_target(&self, name: &str) -> Option<&str> {
@@ -128,6 +138,10 @@ impl Catalog {
     pub(crate) fn pg_observe_clock(&mut self, bytes: &[u8]) -> Result<()> {
         self.clock = self.clock.max(decode(bytes)?);
         Ok(())
+    }
+
+    pub(crate) fn pg_advance_clock(&mut self, clock: u64) {
+        self.clock = self.clock.max(clock);
     }
 
     pub(crate) fn pg_include_object(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
@@ -226,7 +240,7 @@ impl Catalog {
                 (STREAM, field) if field == "plans" || field.starts_with("h:") => {}
                 (STREAM, "0") => {
                     c.streams
-                        .insert(name.clone(), crate::snapshot_codec::read(bytes.as_slice())?);
+                        .insert(name.clone(), crate::snapshot_codec::read(bytes)?);
                 }
                 (STREAM, field) => {
                     let stream = c.streams.get_mut(name).context("missing stream metadata")?;
@@ -294,8 +308,9 @@ impl Catalog {
         self,
         full: bool,
         stored_plans: &BTreeMap<String, StoredPlans>,
-    ) -> Result<Rows> {
+    ) -> Result<PackedRows> {
         let mut rows = Rows::new();
+        let mut refs = RowRefs::new();
         let pending = self
             .pending_manifest_streams()
             .into_iter()
@@ -318,6 +333,10 @@ impl Catalog {
                     );
                     offset = next;
                 }
+                refs.insert(
+                    (GLOBAL, name.clone(), "restore".into()),
+                    restore_refs(&name, &staged),
+                );
                 put(&mut rows, GLOBAL, &name, "restore", &staged)?;
             }
         }
@@ -381,7 +400,9 @@ impl Catalog {
                 )?;
             }
             for (key, item) in std::mem::take(&mut stream.isolated) {
-                put(&mut rows, STREAM, &name, &format!("i:{key}"), &item)?;
+                let field = format!("i:{key}");
+                refs.insert((STREAM, name.clone(), field.clone()), isolation_refs(&item));
+                put(&mut rows, STREAM, &name, &field, &item)?;
             }
             let retained = stored_plans.get(&name);
             let indices = if matches!(retained, Some(StoredPlans::Inline)) {
@@ -407,10 +428,17 @@ impl Catalog {
             let mut encode_batches = || -> Result<()> {
                 for (id, shard) in &mut stream.shards {
                     for (seq, batch) in std::mem::take(&mut shard.batches) {
-                        put(&mut rows, STREAM, &name, &format!("b:{id}:{seq}"), &batch)?;
+                        let field = format!("b:{id}:{seq}");
+                        refs.insert((STREAM, name.clone(), field.clone()), pending_refs(&batch));
+                        put(&mut rows, STREAM, &name, &field, &batch)?;
                     }
                     for (key, window) in std::mem::take(&mut shard.windows) {
-                        put(&mut rows, STREAM, &name, &format!("w:{id}:{key}"), &window)?;
+                        let field = format!("w:{id}:{key}");
+                        refs.insert(
+                            (STREAM, name.clone(), field.clone()),
+                            window_refs(&name, *id, &key, &window),
+                        );
+                        put(&mut rows, STREAM, &name, &field, &window)?;
                     }
                 }
                 Ok(())
@@ -420,7 +448,11 @@ impl Catalog {
             } else {
                 encode_batches()?;
             }
-            let mut header = Vec::new();
+            refs.insert(
+                (STREAM, name.clone(), "0".into()),
+                stream_refs(&name, &stream),
+            );
+            let mut header = Vec::with_capacity(512);
             crate::snapshot_codec::write(&mut header, &stream)?;
             rows.insert((STREAM, name.clone(), "0".into()), header);
             if !full {
@@ -446,7 +478,7 @@ impl Catalog {
                 put(&mut rows, OBJECT, &name, "time", &self.clock)?;
             }
         }
-        Ok(rows)
+        Ok(PackedRows { rows, refs })
     }
 }
 
@@ -455,7 +487,7 @@ pub(crate) fn renew_header(bytes: &[u8], work: &WorkId, now: u64) -> Result<Outc
     if let Err(problem) = stream.renew(work, now) {
         return Ok(Err(problem));
     }
-    let mut header = Vec::new();
+    let mut header = Vec::with_capacity(bytes.len() + 16);
     crate::snapshot_codec::write(&mut header, &stream)?;
     Ok(Ok(header))
 }
@@ -486,48 +518,75 @@ pub(crate) fn expire_object(bytes: &[u8], now: u64, trim: bool) -> Result<Option
 
 pub(crate) type Plans = Arc<[Arc<Compute>]>;
 
+fn stream_refs(name: &str, stream: &Stream) -> (Vec<String>, Vec<String>) {
+    let (protected, mut live) = stream.checkpoints.pg_references(name);
+    live.extend(
+        stream
+            .shards
+            .values()
+            .filter_map(|s| s.compute.lease.as_ref()?.checkpoint_object.clone()),
+    );
+    (protected.into_iter().collect(), live)
+}
+
+fn restore_refs(name: &str, stage: &restore::StagedRestore) -> (Vec<String>, Vec<String>) {
+    (
+        Vec::new(),
+        vec![crate::manifest_key(name, stage.source.epoch)],
+    )
+}
+
+fn isolation_refs(isolation: &Isolation) -> (Vec<String>, Vec<String>) {
+    let mut keys = HashSet::new();
+    recovery::pin_inputs(&isolation.input, &mut keys);
+    (keys.into_iter().collect(), Vec::new())
+}
+
+fn pending_refs(batch: &Pending) -> (Vec<String>, Vec<String>) {
+    (Vec::new(), batch.transient_object().into_iter().collect())
+}
+
+fn window_refs(name: &str, shard: u16, key: &str, w: &Window) -> (Vec<String>, Vec<String>) {
+    let mut live = Vec::with_capacity(
+        usize::from(w.compute.sink.uses_outbox())
+            + usize::from(w.aggregate.is_some())
+            + w.batches.len(),
+    );
+    if w.compute.sink.uses_outbox() {
+        live.push(outbox_key(&window_id(name, shard, key)));
+    }
+    if let Some(state) = &w.aggregate {
+        live.push(state.object.clone());
+    }
+    live.extend(w.batches.iter().map(|d| d.object.clone()));
+    (Vec::new(), live)
+}
+
 pub(crate) fn object_refs(
     name: &str,
     field: &str,
     bytes: &[u8],
     plans: Option<Plans>,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let mut pins = Vec::new();
-    let mut live = Vec::new();
     if field == "0" {
         let stream: Stream = crate::snapshot_codec::read(bytes)?;
-        let (protected, manifests) = stream.checkpoints.pg_references(name);
-        pins.extend(protected);
-        live = manifests;
-        live.extend(
-            stream
-                .shards
-                .values()
-                .filter_map(|s| s.compute.lease.as_ref()?.checkpoint_object.clone()),
-        );
+        Ok(stream_refs(name, &stream))
     } else if field == "restore" {
         let stage: restore::StagedRestore = decode(bytes)?;
-        live.push(crate::manifest_key(name, stage.source.epoch));
+        Ok(restore_refs(name, &stage))
     } else if field.starts_with("i:") {
         let isolation: Isolation = decode(bytes)?;
-        let mut keys = HashSet::new();
-        recovery::pin_inputs(&isolation.input, &mut keys);
-        pins.extend(keys);
+        Ok(isolation_refs(&isolation))
     } else if field.starts_with("b:") {
         let batch: Pending = crate::snapshot_codec::decode_manifest(plans, || decode(bytes))?;
-        live.extend(batch.transient_object());
+        Ok(pending_refs(&batch))
     } else if let Some(window) = field.strip_prefix("w:") {
         let (shard, key) = window
             .split_once(':')
             .context("invalid window reference key")?;
         let w: Window = crate::snapshot_codec::decode_manifest(plans, || decode(bytes))?;
-        if w.compute.sink.uses_outbox() {
-            live.push(outbox_key(&window_id(name, shard.parse()?, key)));
-        }
-        live.extend(w.aggregate.map(|s| s.object));
-        live.extend(w.batches.into_iter().map(|d| d.object));
+        Ok(window_refs(name, shard.parse()?, key, &w))
     } else {
         bail!("unknown reference source");
     }
-    Ok((pins, live))
 }

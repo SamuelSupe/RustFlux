@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use tokio_postgres::Transaction;
 
 // Fixed-size keys also represent object names containing characters PostgreSQL text cannot store.
-fn fingerprints(keys: Vec<String>) -> Result<String> {
+pub(super) fn fingerprints(keys: Vec<String>) -> Result<String> {
     let hashes: Vec<_> = keys
         .iter()
         .map(|key| format!("{:x}", Sha256::digest(key.as_bytes())))
@@ -16,8 +16,15 @@ fn fingerprints(keys: Vec<String>) -> Result<String> {
     Ok(serde_json::to_string(&hashes)?)
 }
 
+pub(super) fn opt_fingerprints(keys: Vec<String>) -> Result<Option<String>> {
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(fingerprints(keys)?))
+}
+
 // A body change invalidates both reverse indexes, including writes from older servers.
-// New writers rebuild affected sources before commit. GC also repairs legacy writes.
+// New writers populate affected rows inline before commit. GC also repairs legacy writes.
 pub(super) async fn refresh(tx: &Transaction<'_>, owners: Option<&[String]>) -> Result<bool> {
     let sources = match owners {
         Some(owners) => {
@@ -48,14 +55,14 @@ pub(super) async fn refresh(tx: &Transaction<'_>, owners: Option<&[String]>) -> 
     let mut plans = BTreeMap::<String, Plans>::new();
     if !names.is_empty() {
         for r in tx.query("SELECT owner,body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=ANY($1) AND field='plans'", &[&names]).await? {
-            plans.insert(r.get(0),serde_json::from_slice(r.get(1))?);
+            plans.insert(r.get(0), serde_json::from_slice(r.get(1))?);
         }
     }
-    let mut kinds = Vec::<i16>::new();
-    let mut owners = Vec::<&str>::new();
-    let mut fields = Vec::<&str>::new();
-    let mut pins = Vec::new();
-    let mut live = Vec::new();
+    let mut kinds = Vec::<i16>::with_capacity(sources.len());
+    let mut owners = Vec::<&str>::with_capacity(sources.len());
+    let mut fields = Vec::<&str>::with_capacity(sources.len());
+    let mut pins = Vec::with_capacity(sources.len());
+    let mut live = Vec::with_capacity(sources.len());
     for r in &sources {
         let name: &str = r.get(1);
         let field: &str = r.get(2);
@@ -64,13 +71,13 @@ pub(super) async fn refresh(tx: &Transaction<'_>, owners: Option<&[String]>) -> 
         kinds.push(r.get(0));
         owners.push(name);
         fields.push(field);
-        pins.push(fingerprints(protected)?);
-        live.push(fingerprints(active)?);
+        pins.push(opt_fingerprints(protected)?);
+        live.push(opt_fingerprints(active)?);
     }
     tx.execute(
         "UPDATE rustflux_catalog_v1 c SET refs_dirty=false,
-        gc_pins=nullif(ARRAY(SELECT json_array_elements_text(d.p::json)), '{}'),
-        live_refs=nullif(ARRAY(SELECT json_array_elements_text(d.l::json)), '{}')
+        gc_pins=CASE WHEN d.p IS NULL THEN NULL ELSE ARRAY(SELECT json_array_elements_text(d.p::json)) END,
+        live_refs=CASE WHEN d.l IS NULL THEN NULL ELSE ARRAY(SELECT json_array_elements_text(d.l::json)) END
         FROM unnest($1::int2[],$2::text[],$3::text[],$4::text[],$5::text[]) d(k,n,f,p,l)
         WHERE (c.kind,c.owner,c.field)=(d.k,d.n,d.f)",
         &[&kinds, &owners, &fields, &pins, &live],
@@ -91,5 +98,5 @@ pub(super) async fn orphans(tx: &Transaction<'_>, objects: Vec<String>) -> Resul
         AND NOT EXISTS(SELECT FROM rustflux_catalog_v1 WHERE kind=2 AND owner=k AND field='object' AND wal_live AND starts_with(k,'wal/'))
         ORDER BY i",
         &[&eligible],
-    ).await?.into_iter().map(|row|row.get(0)).collect())
+    ).await?.into_iter().map(|row| row.get(0)).collect())
 }

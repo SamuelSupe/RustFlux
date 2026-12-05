@@ -73,7 +73,7 @@ async fn publish(client: &Client, store: &Operator, manifest: Arc<Manifest>) -> 
     let length = body.len();
     if !crate::storage::put_if_absent(store, &key, body, "application/json").await?
         && !time::timeout(
-            Duration::from_secs(5),
+            Duration::from_secs(15),
             matches_object(store, &key, length, sha256),
         )
         .await??

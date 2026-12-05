@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::sync::Arc;
 
 use serde::de::{DeserializeOwned, Error, MapAccess, Visitor, value::MapAccessDeserializer};
@@ -50,17 +50,15 @@ pub(crate) fn write(mut output: impl Write, value: &impl Serialize) -> anyhow::R
     Ok(())
 }
 
-pub(crate) fn read<T: DeserializeOwned>(input: impl Read) -> anyhow::Result<T> {
-    let mut input = BufReader::with_capacity(256 * 1024, input);
-    let mode = if input.fill_buf()?.starts_with(MAGIC) {
-        input.consume(MAGIC.len());
-        DecodePlans::Compact(Vec::new())
-    } else {
-        DecodePlans::Legacy(HashMap::new())
+/// Decode an in-memory snapshot slice directly without allocating an intermediate BufReader.
+pub(crate) fn read<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
+    let (body, mode) = match bytes.strip_prefix(MAGIC) {
+        Some(rest) => (rest, DecodePlans::Compact(Vec::new())),
+        None => (bytes, DecodePlans::Legacy(HashMap::new())),
     };
     DECODE.with(|slot| *slot.borrow_mut() = Some(mode));
     let _scope = Decoding;
-    Ok(serde_json::from_reader(input)?)
+    Ok(serde_json::from_slice(body)?)
 }
 
 pub(crate) fn encode_with_table<T>(indices: HashMap<usize, u64>, encode: impl FnOnce() -> T) -> T {
@@ -219,7 +217,7 @@ mod tests {
         write(&mut compact, &first)?;
         assert!(compact.len() < legacy.len() * 3 / 4);
         for snapshot in [&legacy, &compact] {
-            let restored: Input = read(snapshot.as_slice())?;
+            let restored: Input = read(snapshot)?;
             assert!(Arc::ptr_eq(
                 &restored.plan,
                 restored.previous.as_ref().unwrap()
@@ -227,7 +225,7 @@ mod tests {
             assert_eq!(serde_json::to_vec(&restored)?, legacy);
         }
         let invalid = [MAGIC, br#"{"plan":9,"previous":null}"#].concat();
-        assert!(read::<Input>(invalid.as_slice()).is_err());
+        assert!(read::<Input>(&invalid).is_err());
         assert_eq!(serde_json::to_vec(&first)?, legacy);
         Ok(())
     }

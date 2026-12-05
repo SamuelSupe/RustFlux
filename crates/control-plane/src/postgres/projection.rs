@@ -2,14 +2,41 @@
 use super::{
     Command, ComputeRecovery, Lane, Reply,
     batches::{self, BatchRead},
-    transaction,
+    pool::StmtCache,
+    query_database_time, transaction,
 };
 use crate::state::{
     Catalog,
     pg_rows::{OBJECT, Rows},
 };
 use anyhow::{Result, ensure};
-use tokio_postgres::Transaction;
+use std::collections::BTreeSet;
+use tokio_postgres::{Statement, Transaction};
+
+const SQL_OWNERS: &str = "SELECT owner FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field=$1 ORDER BY owner";
+
+const SQL_CHECKPOINT_READY: &str = "SELECT EXISTS(SELECT FROM rustflux_catalog_v1
+     WHERE kind=1 AND field LIKE 'h:%' AND field='h:checkpoint'
+     AND CASE WHEN body=convert_to('true','UTF8') THEN true
+              ELSE convert_from(body,'UTF8')::numeric <= $1::text::numeric END)";
+
+const SQL_CONFIGURE_LOAD: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1
+     WHERE (kind=0 AND ((owner='' AND field IN ('clock','warm','gc'))
+        OR (owner=$1 AND field='restore')))
+     OR (kind=1 AND field NOT LIKE 'd:%'
+        AND (field IN ('0','plans') OR field LIKE 'b:%'
+        OR (owner=$1 AND field<>'h:quota')))";
+
+const SQL_LOAD_BOUNDED: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
+     (kind=0 AND owner='' AND field IN ('clock','warm','gc')) OR
+     (kind=1 AND owner=ANY($1) AND field NOT LIKE 'd:%' AND field NOT LIKE 'b:%' AND field<>'h:quota')";
+
+const SQL_LOAD_FULL: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
+     (kind=0 AND owner='' AND field IN ('clock','warm','gc')) OR
+     (kind=1 AND owner=ANY($1) AND field NOT LIKE 'd:%' AND field<>'h:quota')";
+
+const SQL_INCLUDE_OBJECTS: &str =
+    "SELECT owner,field,body FROM rustflux_catalog_v1 WHERE kind=2 AND owner=ANY($1)";
 
 pub(super) struct Projected {
     pub old: Rows,
@@ -80,77 +107,88 @@ impl<'a> Projection<'a> {
         })
     }
 
-    pub(super) async fn owners(tx: &Transaction<'_>, hint: &str) -> Result<Vec<String>> {
-        Ok(tx.query(
-            "SELECT owner FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field=$1 ORDER BY owner",
-            &[&hint],
-        ).await?.into_iter().map(|r| r.get(0)).collect())
+    pub(super) async fn owners(
+        tx: &Transaction<'_>,
+        stmts: &mut StmtCache,
+        hint: &str,
+    ) -> Result<Vec<String>> {
+        let stmt = stmts.prepare(tx, SQL_OWNERS).await?;
+        Ok(tx
+            .query(&stmt, &[&hint])
+            .await?
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect())
     }
 
-    pub(super) async fn checkpoint_ready(tx: &Transaction<'_>, now: u64) -> Result<bool> {
+    pub(super) async fn checkpoint_ready(
+        tx: &Transaction<'_>,
+        stmts: &mut StmtCache,
+        now: u64,
+    ) -> Result<bool> {
         // Older writers used true as the hint. Their stream headers still decide readiness.
-        Ok(tx
-            .query_one(
-                "SELECT EXISTS(SELECT FROM rustflux_catalog_v1
-             WHERE kind=1 AND field LIKE 'h:%' AND field='h:checkpoint'
-             AND CASE WHEN body=convert_to('true','UTF8') THEN true
-                      ELSE convert_from(body,'UTF8')::numeric <= $1::text::numeric END)",
-                &[&now.to_string()],
-            )
-            .await?
-            .get(0))
+        let stmt = stmts.prepare(tx, SQL_CHECKPOINT_READY).await?;
+        Ok(tx.query_one(&stmt, &[&now.to_string()]).await?.get(0))
     }
 
     pub(super) async fn load(
         &self,
         tx: &Transaction<'_>,
-        now: u64,
+        stmts: &mut StmtCache,
+        time_stmt: &Statement,
         locked_owners: Option<Vec<String>>,
         scoped: bool,
-    ) -> Result<Option<Projected>> {
+    ) -> Result<Option<(u64, Projected)>> {
         if let Self::Configure(stream) = self {
             // Validate both configured and frozen routes, including batches accepted under old plans.
-            let old = transaction::rows(
-                tx.query(
-                    "SELECT kind,owner,field,body FROM rustflux_catalog_v1
-                 WHERE (kind=0 AND ((owner='' AND field IN ('clock','warm','gc'))
-                    OR (owner=$1 AND field='restore')))
-                 OR (kind=1 AND field NOT LIKE 'd:%'
-                    AND (field IN ('0','plans') OR field LIKE 'b:%'
-                    OR (owner=$1 AND field<>'h:quota')))",
-                    &[stream],
-                )
-                .await?,
-            );
+            let load_stmt = stmts.prepare(tx, SQL_CONFIGURE_LOAD).await?;
+            let (now, raw_rows) = tokio::try_join!(query_database_time(tx, time_stmt), async {
+                Ok::<_, anyhow::Error>(tx.query(&load_stmt, &[stream]).await?)
+            },)?;
+            let old = transaction::rows(raw_rows);
             let catalog = Catalog::pg_unpack(&old)?;
-            return Ok(Some(Projected {
-                old,
-                catalog,
-                relay: None,
-            }));
+            return Ok(Some((
+                now,
+                Projected {
+                    old,
+                    catalog,
+                    relay: None,
+                },
+            )));
         }
-        let owners = if let Some(owners) = locked_owners {
-            owners
-        } else if let Some((field, _)) = self.idle_check() {
-            Self::owners(tx, field).await?
-        } else if let Self::Completion(work, _) = self {
-            vec![work.stream.clone()]
-        } else if let Self::Manifest(name) | Self::Stream(name) = self {
-            vec![(*name).to_owned()]
-        } else {
-            vec![]
-        };
         let batch_read = self.batch_read();
-        let query = if batch_read.is_some() {
-            "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
-             (kind=0 AND owner='' AND field IN ('clock','warm','gc')) OR
-             (kind=1 AND owner=ANY($1) AND field NOT LIKE 'd:%' AND field NOT LIKE 'b:%' AND field<>'h:quota')"
+        let sql = if batch_read.is_some() {
+            SQL_LOAD_BOUNDED
         } else {
-            "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
-             (kind=0 AND owner='' AND field IN ('clock','warm','gc')) OR
-             (kind=1 AND owner=ANY($1) AND field NOT LIKE 'd:%' AND field<>'h:quota')"
+            SQL_LOAD_FULL
         };
-        let mut old = transaction::rows(tx.query(query, &[&owners]).await?);
+        let (now, mut old) = if let Some(owners) = locked_owners {
+            let load_stmt = stmts.prepare(tx, sql).await?;
+            let (now, raw_rows) = tokio::try_join!(query_database_time(tx, time_stmt), async {
+                Ok::<_, anyhow::Error>(tx.query(&load_stmt, &[&owners]).await?)
+            },)?;
+            (now, transaction::rows(raw_rows))
+        } else if let Some((field, _)) = self.idle_check() {
+            let owners_stmt = stmts.prepare(tx, SQL_OWNERS).await?;
+            let (now, owner_rows) = tokio::try_join!(query_database_time(tx, time_stmt), async {
+                Ok::<_, anyhow::Error>(tx.query(&owners_stmt, &[&field]).await?)
+            },)?;
+            let owners: Vec<String> = owner_rows.into_iter().map(|r| r.get(0)).collect();
+            let load_stmt = stmts.prepare(tx, sql).await?;
+            let old = transaction::rows(tx.query(&load_stmt, &[&owners]).await?);
+            (now, old)
+        } else {
+            let owners = match self {
+                Self::Completion(work, _) => vec![work.stream.clone()],
+                Self::Manifest(name) | Self::Stream(name) => vec![(*name).to_owned()],
+                _ => vec![],
+            };
+            let load_stmt = stmts.prepare(tx, sql).await?;
+            let (now, raw_rows) = tokio::try_join!(query_database_time(tx, time_stmt), async {
+                Ok::<_, anyhow::Error>(tx.query(&load_stmt, &[&owners]).await?)
+            },)?;
+            (now, transaction::rows(raw_rows))
+        };
         let mut catalog = if matches!(self, Self::Barrier) {
             let mut headers = Catalog::pg_unpack(&old)?;
             let due = headers.pg_due_checkpoints(now.max(headers.pg_clock()));
@@ -158,12 +196,12 @@ impl<'a> Projection<'a> {
             if due.is_empty() {
                 headers
             } else {
-                BatchRead::Checkpoint.load(tx, &mut old).await?;
+                BatchRead::Checkpoint.load(tx, stmts, &mut old).await?;
                 Catalog::pg_unpack(&old)?
             }
         } else {
             if let Some(read) = batch_read {
-                read.load(tx, &mut old).await?;
+                read.load(tx, stmts, &mut old).await?;
             }
             Catalog::pg_unpack(&old)?
         };
@@ -171,8 +209,13 @@ impl<'a> Projection<'a> {
             && let Some((name, shard)) =
                 catalog.pg_raw_claim_shard(token, now.max(catalog.pg_clock()))
         {
-            batches::load_raw_lease(tx, &mut old, name, shard).await?;
+            let chosen = name.to_owned();
+            let observed_clock = catalog.pg_clock();
+            let keep = BTreeSet::from([chosen.clone()]);
+            catalog.pg_retain_streams(&mut old, &keep);
+            batches::load_raw_lease(tx, stmts, &mut old, &chosen, shard).await?;
             catalog = Catalog::pg_unpack(&old)?;
+            catalog.pg_advance_clock(observed_clock);
         }
         if matches!(self, Self::Barrier) {
             let final_cuts = catalog.pg_final_cuts(now.max(catalog.pg_clock()));
@@ -185,7 +228,7 @@ impl<'a> Projection<'a> {
         }
         let mut relay = None;
         if let Self::Deleted(objects) = self {
-            include_objects(tx, objects, &mut old, &mut catalog).await?;
+            include_objects(tx, stmts, objects, &mut old, &mut catalog).await?;
         } else if let Self::Completion(work, release_relay) = self {
             let (objects, target) = catalog.pg_completion_dependencies(
                 work,
@@ -194,20 +237,25 @@ impl<'a> Projection<'a> {
             );
             relay = target;
             let objects = Vec::from_iter(objects);
-            if scoped && (relay.is_some() || !transaction::try_lock_objects(tx, &objects).await?) {
+            if scoped
+                && (relay.is_some() || !transaction::try_lock_objects(tx, stmts, &objects).await?)
+            {
                 return Ok(None);
             }
-            let loaded = include_objects(tx, &objects, &mut old, &mut catalog).await?;
+            let loaded = include_objects(tx, stmts, &objects, &mut old, &mut catalog).await?;
             ensure!(
                 loaded == objects.len(),
                 "missing WAL reference for leased batch"
             );
         }
-        Ok(Some(Projected {
-            old,
-            catalog,
-            relay,
-        }))
+        Ok(Some((
+            now,
+            Projected {
+                old,
+                catalog,
+                relay,
+            },
+        )))
     }
 }
 
@@ -215,6 +263,7 @@ impl<'a> Projection<'a> {
 // operation adds a garbage marker, keep every previously committed field in it.
 pub(super) async fn include_objects(
     tx: &Transaction<'_>,
+    stmts: &mut StmtCache,
     names: &[String],
     old: &mut Rows,
     catalog: &mut Catalog,
@@ -222,12 +271,8 @@ pub(super) async fn include_objects(
     if names.is_empty() {
         return Ok(0);
     }
-    let rows = tx
-        .query(
-            "SELECT owner,field,body FROM rustflux_catalog_v1 WHERE kind=2 AND owner=ANY($1)",
-            &[&names],
-        )
-        .await?;
+    let stmt = stmts.prepare(tx, SQL_INCLUDE_OBJECTS).await?;
+    let rows = tx.query(&stmt, &[&names]).await?;
     let mut count = 0;
     for row in rows {
         let name: String = row.get(0);

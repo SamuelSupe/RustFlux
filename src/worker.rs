@@ -31,6 +31,9 @@ pub struct Worker {
 impl Worker {
     pub async fn run(&self, lane: Lane, mut stop: watch::Receiver<bool>) {
         let mut token = Uuid::now_v7().to_string();
+        // Per-slot jitter prevents synchronized polling waves across worker pools.
+        let jitter_ms = u64::from(Uuid::now_v7().as_bytes()[15] % 50);
+        let mut idle_ms = 75u64;
         while !*stop.borrow() {
             match self
                 .control
@@ -45,6 +48,7 @@ impl Worker {
             {
                 Ok(Reply::Work(work)) => {
                     if let Some(work) = *work {
+                        idle_ms = 75;
                         self.attempt(work).await;
                         token = Uuid::now_v7().to_string();
                         continue;
@@ -53,9 +57,11 @@ impl Worker {
                 Ok(_) => tracing::warn!(?lane, "unexpected work claim response"),
                 Err(error) => tracing::debug!(%error, ?lane, "could not claim work"),
             }
+            let sleep = Duration::from_millis(idle_ms + jitter_ms);
+            idle_ms = (idle_ms * 2).min(300);
             tokio::select! {
                 _ = stop.changed() => {}
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                _ = tokio::time::sleep(sleep) => {}
             }
         }
     }
@@ -64,7 +70,26 @@ impl Worker {
         let id = control_plane::WorkId::from(&work);
         let completion = async {
             let command = self.execute_lease(&mut work).await;
-            self.control.write(command).await
+            let mut last_error = None;
+            for delay_ms in [0u64, 100, 250] {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                match self.control.write(command.clone()).await {
+                    Ok(reply) => return Ok(reply),
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            stream = %id.stream,
+                            shard = id.shard,
+                            lane = ?id.lane,
+                            "retrying worker completion acknowledgement"
+                        );
+                        last_error = Some(error);
+                    }
+                }
+            }
+            Err(last_error.expect("completion retry recorded an error"))
         };
         let result = tokio::select! {
             biased;
@@ -178,7 +203,8 @@ impl Worker {
                 let pairs: Vec<(wal_format::Frame, Bytes)> =
                     all.iter().map(|d| d.frame.clone()).zip(frames).collect();
                 let (combined, offsets) = tokio::task::spawn_blocking(move || {
-                    let mut combined = Vec::new();
+                    let total_len: usize = pairs.iter().map(|(_, encoded)| encoded.len()).sum();
+                    let mut combined = Vec::with_capacity(total_len);
                     let mut offsets = Vec::with_capacity(pairs.len());
                     for (frame, encoded) in pairs {
                         wal_format::decode(&frame, &encoded)?;
@@ -256,32 +282,27 @@ impl Worker {
             .collect();
         let batch_result: Result<CheckpointUpdate> =
             tokio::time::timeout(Duration::from_secs(30), async {
-                let mut prior = match previous {
+                let prior = match previous {
                     Some(state) => Some(checkpoint::read(&self.store, state).await?),
                     None => None,
                 };
                 let frames = self.fetch_frames(&all).await?;
-                let mut state = None;
+                let mut batch_inputs = Vec::with_capacity(all.len());
                 for (data, frame) in all.iter().zip(frames) {
-                    if let Some(encoded) = state.take() {
-                        prior = Some(checkpoint::decode(encoded)?);
-                    }
-                    let inputs = self
-                        .inputs(config, std::slice::from_ref(data), Some(frame))
-                        .await?;
-                    state = Some(
-                        compute::aggregate(
-                            self.runtime.clone(),
-                            config,
-                            inputs,
-                            prior.take(),
-                            *max_state_bytes,
-                        )
-                        .await
-                        .map_err(query_failure)?,
+                    batch_inputs.push(
+                        self.inputs(config, std::slice::from_ref(data), Some(frame))
+                            .await?,
                     );
                 }
-                let state = state.context("empty incremental lease")?;
+                let state = compute::aggregate_batch(
+                    self.runtime.clone(),
+                    config,
+                    batch_inputs,
+                    prior,
+                    *max_state_bytes,
+                )
+                .await
+                .map_err(query_failure)?;
                 let next = checkpoint::write(&self.store, object.clone(), state).await?;
                 Ok(CheckpointUpdate {
                     previous: previous.as_ref().map(|state| state.object.clone()),
@@ -386,6 +407,9 @@ impl Worker {
         loop {
             sleep_until((Instant::now() + delay).min(valid_until)).await;
             let sent_at = Instant::now();
+            if sent_at >= valid_until {
+                return;
+            }
             match timeout_at(
                 valid_until,
                 self.control.write(Command::Renew {
@@ -400,8 +424,14 @@ impl Worker {
                     delay = ttl / 3;
                 }
                 Ok(Ok(Reply::Unit(Err(Problem::Expired)))) => return,
-                _ if Instant::now() >= valid_until => return,
-                _ => delay = ttl / 6,
+                _ => {
+                    let now = Instant::now();
+                    if now >= valid_until {
+                        return;
+                    }
+                    let remaining = valid_until.saturating_duration_since(now);
+                    delay = (ttl / 12).min(remaining / 2).max(Duration::from_millis(50));
+                }
             }
         }
     }
@@ -435,7 +465,10 @@ impl Worker {
             Task::Compute {
                 data, window: true, ..
             } => {
-                let encoded = storage::read_frame(&self.store, data).await?;
+                let encoded = match encoded {
+                    Some(bytes) => bytes,
+                    None => storage::read_frame(&self.store, data).await?,
+                };
                 let encoded = tokio::task::spawn_blocking({
                     let frame = data.frame.clone();
                     move || {
@@ -665,7 +698,7 @@ impl Worker {
                     .as_deref()
                     .context("a stream route requires a partition key")?;
                 headers.insert("x-input-source", input.parse()?);
-                let response = self
+                let mut response = self
                     .http
                     .post(format!("{base}/_ingest/{stream}"))
                     .bearer_auth(&self.internal_token)
@@ -681,6 +714,8 @@ impl Worker {
                 if response.status() != reqwest::StatusCode::ACCEPTED {
                     return Err(SinkHttpStatus(response.status()).into());
                 }
+                // Drain a small response body so HTTP/1.1 keep-alive connections can be reused.
+                let _ = tokio::time::timeout(Duration::from_millis(50), response.chunk()).await;
                 Ok(())
             }
             Sink::Object { prefix } => {
@@ -740,7 +775,7 @@ async fn deliver_http(
     kind: &str,
     body: Bytes,
 ) -> Result<()> {
-    let response = request
+    let mut response = request
         .header("content-type", kind)
         .header("idempotency-key", id)
         .timeout(Duration::from_secs(15))
@@ -751,6 +786,7 @@ async fn deliver_http(
     if !response.status().is_success() {
         return Err(SinkHttpStatus(response.status()).into());
     }
+    let _ = tokio::time::timeout(Duration::from_millis(50), response.chunk()).await;
     Ok(())
 }
 
@@ -948,6 +984,89 @@ mod tests {
             acknowledged.load(Ordering::Acquire),
             "control requires a renewal before it can acknowledge delivery"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_retries_transient_completion_acknowledgement_error() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route("/sink", post(|| async { axum::http::StatusCode::OK }))
+            .route(
+                "/_control",
+                post(
+                    |State(attempts): State<Arc<AtomicUsize>>, Json(request): Json<Request>| async move {
+                        if matches!(request, Request::Write(Command::Complete { success: true, .. }))
+                        {
+                            let n = attempts.fetch_add(1, Ordering::AcqRel);
+                            if n == 0 {
+                                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            return Json(ResponseBody::Write(Reply::Unit(Ok(())))).into_response();
+                        }
+                        Json(ResponseBody::Write(Reply::Unit(Ok(())))).into_response()
+                    },
+                ),
+            )
+            .with_state(attempts.clone());
+        use axum::response::IntoResponse;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let store = Operator::new(opendal::services::Memory::default())?.finish();
+        let payload = b"{\"value\":1}\n";
+        let encoded = zstd::stream::encode_all(payload.as_slice(), 1)?;
+        let frame = wal_format::Frame {
+            offset: 0,
+            length: encoded.len() as u64,
+            original_len: payload.len() as u64,
+            sha256: Sha256::digest(payload).into(),
+        };
+        store.write("test-retry", encoded).await?;
+        let http = reqwest::Client::new();
+        let worker = Worker {
+            control: Client::new(http.clone(), vec![url.clone()], "test-only".into()),
+            store,
+            sink_http: http.clone(),
+            http,
+            runtime: Arc::new(RuntimeEnv::default()),
+            ingest_url: None,
+            internal_token: "test-only".into(),
+        };
+        let work = Work {
+            stream: "source".into(),
+            shard: 0,
+            lane: Lane::Raw,
+            lease_id: 1,
+            task: Task::Raw {
+                data: Data {
+                    object: "test-retry".into(),
+                    content_type: NDJSON.into(),
+                    frame,
+                    schema_version: None,
+                    event_time_ms: None,
+                    source: None,
+                    partition: None,
+                    receipt: Receipt {
+                        stream_id: "source".into(),
+                        batch_id: "batch".into(),
+                        seq_start: 1,
+                        seq_end: 1,
+                        record_count: 1,
+                    },
+                },
+                sink: Sink::Http {
+                    url: format!("{url}/sink"),
+                },
+            },
+            following: Vec::new(),
+            fresh: true,
+        };
+        worker.attempt(work).await;
+        server.abort();
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
         Ok(())
     }
 }

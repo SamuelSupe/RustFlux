@@ -79,7 +79,11 @@ pub fn is_blocked_ip(ip: IpAddr, block_private: bool) -> bool {
 fn is_blocked_v4(ip: Ipv4Addr, block_private: bool) -> bool {
     let octets = ip.octets();
     let cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
-    if ip.is_link_local()
+    let this_network = octets[0] == 0;
+    let reserved = octets[0] >= 240;
+    if this_network
+        || reserved
+        || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
@@ -95,6 +99,17 @@ fn is_blocked_v6(ip: Ipv6Addr, block_private: bool) -> bool {
         return is_blocked_v4(v4, block_private);
     }
     let segments = ip.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the low 32 bits.
+    if segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0
+        && segments[5] == 0
+    {
+        let v4 = Ipv4Addr::from(((segments[6] as u32) << 16) | (segments[7] as u32));
+        return is_blocked_v4(v4, block_private);
+    }
     let link_local = (segments[0] & 0xffc0) == 0xfe80;
     let aws_imds_v6 = ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
     let unique_local = (segments[0] & 0xfe00) == 0xfc00;
@@ -119,8 +134,18 @@ impl Resolve for SafeDnsResolver {
         let host = name.as_str().to_owned();
         let block_private = self.block_private;
         Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await?
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(3),
+                tokio::net::lookup_host((host.as_str(), 0)),
+            )
+            .await
+            .map_err(|_| {
+                Box::new(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "sink destination DNS resolution timed out",
+                )) as Box<dyn std::error::Error + Send + Sync>
+            })??;
+            let addrs: Vec<SocketAddr> = resolved
                 .filter(|addr| !is_blocked_ip(addr.ip(), block_private))
                 .collect();
             if addrs.is_empty() {
@@ -141,6 +166,8 @@ pub fn sink_client() -> Result<reqwest::Client> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .tcp_keepalive(Duration::from_secs(30))
         .dns_resolver(Arc::new(SafeDnsResolver::new(block_private_sinks())))
         .build()?)
 }
@@ -169,6 +196,23 @@ mod tests {
         assert!(is_blocked_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), true));
         assert!(!is_blocked_ip(
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            false
+        ));
+        assert!(is_blocked_ip(IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3)), false));
+        assert!(is_blocked_ip(
+            IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),
+            false
+        ));
+        assert!(is_blocked_ip(
+            IpAddr::V6("64:ff9b::169.254.169.254".parse().unwrap()),
+            false
+        ));
+        assert!(is_blocked_ip(
+            IpAddr::V6("64:ff9b::10.0.0.1".parse().unwrap()),
+            true
+        ));
+        assert!(!is_blocked_ip(
+            IpAddr::V6("64:ff9b::10.0.0.1".parse().unwrap()),
             false
         ));
     }

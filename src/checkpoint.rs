@@ -95,18 +95,21 @@ impl Write for Chunks {
 }
 
 pub async fn write(op: &Operator, object: String, payload: Buffer) -> Result<AggregateCheckpoint> {
+    let bytes = payload.len();
     ensure!(
-        (1..=MAX_STATE_BYTES).contains(&payload.len()),
+        (1..=MAX_STATE_BYTES).contains(&bytes),
         "invalid aggregate checkpoint length"
     );
-    let mut hash = Sha256::new();
-    for chunk in payload.clone() {
-        hash.update(chunk);
-    }
+    let sha256 = if bytes >= 64 * 1024 {
+        let to_hash = payload.clone();
+        tokio::task::spawn_blocking(move || hash_buffer(to_hash)).await?
+    } else {
+        hash_buffer(payload.clone())
+    };
     let checkpoint = AggregateCheckpoint {
         object,
-        bytes: payload.len(),
-        sha256: hash.finalize().into(),
+        bytes,
+        sha256,
     };
     if !crate::storage::put_if_absent(op, &checkpoint.object, payload, wal_format::ARROW).await? {
         verified_chunks(op, &checkpoint).await?;
@@ -114,11 +117,24 @@ pub async fn write(op: &Operator, object: String, payload: Buffer) -> Result<Agg
     Ok(checkpoint)
 }
 
+fn hash_buffer(payload: Buffer) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for chunk in payload {
+        hash.update(chunk);
+    }
+    hash.finalize().into()
+}
+
 pub async fn read(
     op: &Operator,
     checkpoint: &AggregateCheckpoint,
 ) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    decode(verified_chunks(op, checkpoint).await?)
+    let chunks = verified_chunks(op, checkpoint).await?;
+    if checkpoint.bytes >= 64 * 1024 {
+        tokio::task::spawn_blocking(move || decode(chunks)).await?
+    } else {
+        decode(chunks)
+    }
 }
 
 pub fn decode(chunks: impl IntoIterator<Item = Bytes>) -> Result<(SchemaRef, Vec<RecordBatch>)> {

@@ -648,6 +648,88 @@ async fn scoped_requests_respect_time_recorded_by_other_entities() -> Result<()>
 
 #[tokio::test]
 #[ignore = "requires PostgreSQL"]
+async fn expired_lease_cannot_be_renewed_after_the_clock_moves_back() -> Result<()> {
+    use control_plane::{Command as Cmd, Control, LEASE_MS, Lane, Problem, Reply};
+    let dbs = Databases::new()?;
+    let backend = Control::open_postgres(&dbs.url(false)).await?;
+    let local = "http://local".to_owned();
+    let mut client =
+        control_plane::Client::new(Client::new(), vec![local.clone()], INTERNAL.into());
+    client.use_local(local, backend);
+
+    let pipeline = serde_json::from_value(serde_json::json!({
+        "shards":1,"parallelism":1,"raw":{"type":"object","prefix":"raw"}
+    }))?;
+    assert!(matches!(
+        client
+            .write(Cmd::Configure {
+                stream: "logs".into(),
+                pipeline: Box::new(pipeline),
+                now: None,
+                check_pending_routes: true,
+            })
+            .await?,
+        Reply::Pipeline(result) if result.is_ok()
+    ));
+    let object = format!("wal/{}", Uuid::now_v7());
+    assert!(matches!(
+        client
+            .write(Cmd::Prepare {
+                object: object.clone(),
+                now: 0
+            })
+            .await?,
+        Reply::Unit(Ok(()))
+    ));
+    assert!(matches!(
+        client
+            .write(Cmd::Commit {
+                object,
+                parts: vec![raw_part("logs", 8)],
+                now: 0,
+                limits: Default::default(),
+            })
+            .await?,
+        Reply::Commit(Ok(_))
+    ));
+    let Reply::Work(work) = client
+        .write(Cmd::Claim {
+            lane: Lane::Raw,
+            token: "worker".into(),
+            now: 0,
+            renewable: true,
+            batch: true,
+        })
+        .await?
+    else {
+        anyhow::bail!("expected a raw lease response");
+    };
+    let work = work.context("expected a live raw lease")?;
+
+    // Another entity supplies a future time floor, then its row is collected.
+    dbs.execute(&format!(
+        "INSERT INTO rustflux_catalog_v1(kind,owner,field,body) VALUES
+        (2,'wal/clock','time',convert_to(
+        ((extract(epoch from clock_timestamp())*1000)::bigint + {LEASE_MS} + 60000)::text,'UTF8'))"
+    ))?;
+    let renew = Cmd::Renew {
+        work: (&work).into(),
+        now: 0,
+    };
+    assert!(matches!(
+        client.write(renew.clone()).await?,
+        Reply::Unit(Err(Problem::Expired))
+    ));
+    dbs.execute("DELETE FROM rustflux_catalog_v1 WHERE kind=2 AND owner='wal/clock'")?;
+    assert!(matches!(
+        client.write(renew).await?,
+        Reply::Unit(Err(Problem::Expired))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
 async fn orphan_scan_keeps_staged_manifest_and_pending_upload() -> Result<()> {
     use control_plane::{
         Command as Cmd, Control, Reply, Request, ResponseBody, RestoreSource, manifest_key,

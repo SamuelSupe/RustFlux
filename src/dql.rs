@@ -13,6 +13,7 @@ use literal::Literal;
 
 const MAX_QUERY_BYTES: usize = 16 * 1024;
 const MAX_QUERY_TOKENS: usize = 512;
+const MAX_FILTER_DEPTH: usize = 64;
 
 pub fn compile(stream: &str, query: &str, schema: &Schema) -> Result<String> {
     ensure!(query.len() <= MAX_QUERY_BYTES, "DQL exceeds 16 KiB");
@@ -33,6 +34,7 @@ pub fn compile(stream: &str, query: &str, schema: &Schema) -> Result<String> {
     let mut parser = Parser {
         tokens: tokens.into_iter().peekable(),
         schema,
+        depth: 0,
     };
     ensure!(
         parser.keyword("L"),
@@ -182,6 +184,7 @@ impl fmt::Display for Filter {
 struct Parser<'a> {
     tokens: Peekable<IntoIter<Token>>,
     schema: &'a Schema,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -283,6 +286,17 @@ impl Parser<'_> {
     }
 
     fn predicate(&mut self) -> Result<Filter> {
+        ensure!(
+            self.depth < MAX_FILTER_DEPTH,
+            "DQL filter nesting exceeds limit"
+        );
+        self.depth += 1;
+        let result = self.predicate_inner();
+        self.depth -= 1;
+        result
+    }
+
+    fn predicate_inner(&mut self) -> Result<Filter> {
         if self.keyword("not") {
             return Ok(Filter::Not(Box::new(self.predicate()?)));
         }
@@ -487,6 +501,85 @@ mod tests {
             serde_json::json!({"too_small":1})
         );
         assert!(compile("logs", "L::logs:(*) {value = 1e-400}", &schema).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compares_cross_sign_64bit_integers_without_float_rounding() -> Result<()> {
+        use datafusion::arrow::array::{Int64Array, UInt64Array};
+
+        let i64_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int64,
+            false,
+        )]));
+        let i64_batch = RecordBatch::try_new(
+            i64_schema.clone(),
+            vec![Arc::new(Int64Array::from(vec![i64::MAX - 1, i64::MAX]))],
+        )?;
+        let sql = compile(
+            "logs",
+            "L::logs:(count(*) AS below) {value < 9223372036854775808}",
+            &i64_schema,
+        )?;
+        assert!(
+            sql.contains("DECIMAL(20, 0)"),
+            "expected exact decimal cast: {sql}"
+        );
+        let result = crate::compute::run(
+            crate::compute::runtime()?,
+            crate::compute::Inputs::single(i64_schema.clone(), vec![i64_batch]),
+            &[],
+            &sql,
+        )
+        .await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&result)?,
+            serde_json::json!({"below": 2})
+        );
+
+        let u64_schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::UInt64,
+            false,
+        )]));
+        let u64_batch = RecordBatch::try_new(
+            u64_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![0, u64::MAX]))],
+        )?;
+        let sql = compile(
+            "logs",
+            "L::logs:(count(*) AS above) {value > -1}",
+            &u64_schema,
+        )?;
+        assert!(
+            sql.contains("DECIMAL(20, 0)"),
+            "expected exact decimal cast: {sql}"
+        );
+        let result = crate::compute::run(
+            crate::compute::runtime()?,
+            crate::compute::Inputs::single(u64_schema, vec![u64_batch]),
+            &[],
+            &sql,
+        )
+        .await?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&result)?,
+            serde_json::json!({"above": 2})
+        );
+
+        let bool_schema = Schema::new(vec![
+            Field::new("active", DataType::Boolean, false),
+            Field::new("value", DataType::Int64, false),
+        ]);
+        assert!(compile("logs", "L::logs:(*) {active = 1}", &bool_schema).is_err());
+        assert!(compile("logs", "L::logs:(*) {value = true}", &bool_schema).is_err());
+        let nested = format!(
+            "L::logs:(*) {{ {}value = 1{} }}",
+            "(".repeat(MAX_FILTER_DEPTH + 2),
+            ")".repeat(MAX_FILTER_DEPTH + 2)
+        );
+        assert!(compile("logs", &nested, &bool_schema).is_err());
         Ok(())
     }
 }

@@ -10,10 +10,84 @@ use super::*;
 use crate::state::Catalog;
 use anyhow::{Context, ensure};
 use batches::BatchRead;
-use pool::Pool;
+use pool::{Pool, StmtCache};
 use std::sync::atomic::AtomicBool;
-use tokio_postgres::{IsolationLevel, Transaction};
+use tokio_postgres::{IsolationLevel, Statement, Transaction, error::SqlState};
 use transaction::{ReadScope, Scope};
+
+const SQL_DURABILITY: &str = "SELECT set_config('synchronous_commit', 'on', true),
+    set_config('rustflux.inline_refs', 'on', true),
+    current_setting('fsync')='on',
+    current_setting('synchronous_standby_names') <> '',
+    NOT pg_is_in_recovery()";
+
+const SQL_DATABASE_TIME: &str =
+    "SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint, NOT pg_is_in_recovery(),
+        (SELECT body FROM rustflux_catalog_v1 WHERE field='time'
+            AND kind IN (1,2) ORDER BY length(body) DESC, body DESC LIMIT 1),
+        (SELECT body FROM rustflux_catalog_v1 WHERE kind=0 AND owner='' AND field='clock')";
+
+const SQL_NEXT_EPOCH: &str = "SELECT nextval('rustflux_epoch')";
+
+const SQL_IDLE_HINT: &str = "SELECT EXISTS(SELECT 1 FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field=$1)";
+
+const SQL_PENDING_MANIFESTS: &str =
+    "SELECT owner FROM rustflux_catalog_v1 WHERE kind=1 AND field='h:manifest' ORDER BY owner";
+
+const SQL_MAINTENANCE_POLL: &str = "SELECT NOT pg_is_in_recovery(),
+    EXISTS(SELECT 1 FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field='h:timer')";
+
+const SQL_UPGRADE_INDEX_BODY_FN: &str = r#"
+CREATE OR REPLACE FUNCTION rustflux_index_body() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE doc json;
+BEGIN
+    IF (NEW.kind=1 AND NEW.field LIKE 'd:%') OR (NEW.kind=2 AND NEW.field='object') THEN
+        doc := replace(convert_from(NEW.body,'UTF8'), chr(92)||'u0000', chr(92)||'ufffd')::json;
+    END IF;
+    IF NEW.kind=1 AND NEW.field LIKE 'd:%' THEN
+        NEW.dedup_until := (doc->>'until')::numeric;
+    ELSIF NEW.kind=2 AND NEW.field='object' THEN
+        NEW.upload_until := (doc->>'upload')::numeric;
+        NEW.group_until := (doc->'receipt'->>0)::numeric;
+        NEW.garbage := (doc->>'garbage')::boolean;
+        NEW.wal_live := NEW.upload_until IS NOT NULL OR doc->>'references' IS NOT NULL;
+    ELSIF (NEW.kind=1 AND (NEW.field='0' OR NEW.field LIKE 'i:%'
+            OR NEW.field LIKE 'b:%' OR NEW.field LIKE 'w:%')) OR (NEW.kind=0 AND NEW.field='restore') THEN
+        IF current_setting('rustflux.inline_refs', true) IS DISTINCT FROM 'on' THEN
+            NEW.refs_dirty := true;
+        END IF;
+    END IF;
+    RETURN NEW;
+END $$;
+"#;
+
+const MAX_PG_RETRIES: usize = 2;
+
+fn needs_epoch(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Configure { .. }
+            | Command::Rescale { .. }
+            | Command::AdvanceWatermark { .. }
+            | Command::Commit { .. }
+            | Command::Claim { .. }
+            | Command::Reconcile { .. }
+            | Command::CheckpointBarrier { .. }
+    )
+}
+
+fn is_retryable_pg_error(err: &anyhow::Error, reused_before_commit: bool) -> bool {
+    if let Some(pg) = err.downcast_ref::<tokio_postgres::Error>() {
+        if let Some(code) = pg.code() {
+            return matches!(
+                *code,
+                SqlState::T_R_DEADLOCK_DETECTED | SqlState::T_R_SERIALIZATION_FAILURE
+            );
+        }
+        return reused_before_commit && pg.is_closed();
+    }
+    false
+}
 
 #[derive(Clone)]
 pub struct Control {
@@ -29,10 +103,11 @@ impl Control {
             maintenance: Arc::new(AtomicBool::new(false)),
             standalone: std::env::var("RUSTFLUX_PG_ALLOW_STANDALONE").as_deref() == Ok("1"),
         };
-        let mut client = control.pool.get().await?;
+        let mut conn = control.pool.get().await?;
+        let (client, stmts) = conn.split_mut();
         let tx = client.transaction().await?;
-        transaction::lock(&tx, None).await?;
-        control.durability(&tx).await?;
+        transaction::lock(&tx, stmts, None).await?;
+        control.durability(&tx, stmts).await?;
         tx.batch_execute(include_str!("schema.sql")).await?;
         let indexed: bool = tx
             .query_one(
@@ -43,6 +118,8 @@ impl Control {
             .get(0);
         if !indexed {
             tx.batch_execute(include_str!("maintenance.sql")).await?;
+        } else {
+            tx.batch_execute(SQL_UPGRADE_INDEX_BODY_FN).await?;
         }
         let indexed: bool = tx
             .query_one(
@@ -56,44 +133,83 @@ impl Control {
         }
         while references::refresh(&tx, None).await? {}
         tx.commit().await?;
-        client.release();
+        conn.release();
 
         Ok(control)
     }
 
-    async fn durability(&self, tx: &Transaction<'_>) -> Result<()> {
-        tx.batch_execute("SET LOCAL synchronous_commit = on")
-            .await?;
-        let row=tx.query_one("SELECT current_setting('fsync')='on', current_setting('synchronous_standby_names') <> '', NOT pg_is_in_recovery()", &[]).await?;
+    async fn durability(&self, tx: &Transaction<'_>, stmts: &mut StmtCache) -> Result<()> {
+        let stmt = stmts.prepare(tx, SQL_DURABILITY).await?;
+        let row = tx.query_one(&stmt, &[]).await?;
         ensure!(
-            row.get::<_, bool>(0) && row.get::<_, bool>(2),
+            row.get::<_, bool>(2) && row.get::<_, bool>(4),
             "PostgreSQL requires a writable primary with fsync enabled"
         );
         ensure!(
-            self.standalone || row.get::<_, bool>(1),
+            self.standalone || row.get::<_, bool>(3),
             "PostgreSQL requires synchronous standbys; single-node development requires RUSTFLUX_PG_ALLOW_STANDALONE=1"
         );
         Ok(())
     }
 
     pub async fn ready(&self) -> Result<()> {
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await?;
-        self.durability(&tx).await?;
-        tx.commit().await?;
-        client.release();
-        Ok(())
+        for attempt in 0..=MAX_PG_RETRIES {
+            let mut conn = self.pool.get().await?;
+            let reused = conn.is_reused();
+            let result: Result<()> = async {
+                let (client, stmts) = conn.split_mut();
+                let tx = client.transaction().await?;
+                self.durability(&tx, stmts).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    conn.release();
+                    return Ok(());
+                }
+                Err(err) if attempt < MAX_PG_RETRIES && is_retryable_pg_error(&err, reused) => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns")
     }
 
     pub async fn collect_page(&self) -> Result<(Vec<String>, bool)> {
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await?;
-        self.durability(&tx).await?;
-        transaction::lock(&tx, None).await?;
-        let page = collect::page(&tx, database_time(&tx).await?).await?;
-        tx.commit().await?;
-        client.release();
-        Ok(page)
+        for attempt in 0..=MAX_PG_RETRIES {
+            let mut conn = self.pool.get().await?;
+            let reused = conn.is_reused();
+            let mut committing = false;
+            let result: Result<(Vec<String>, bool)> = async {
+                let (client, stmts) = conn.split_mut();
+                let tx = client.transaction().await?;
+                self.durability(&tx, stmts).await?;
+                transaction::lock(&tx, stmts, None).await?;
+                let now = database_time(&tx, stmts).await?;
+                let page = collect::page(&tx, stmts, now).await?;
+                committing = true;
+                tx.commit().await?;
+                Ok(page)
+            }
+            .await;
+            match result {
+                Ok(page) => {
+                    conn.release();
+                    return Ok(page);
+                }
+                Err(err)
+                    if attempt < MAX_PG_RETRIES
+                        && is_retryable_pg_error(&err, reused && !committing) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns")
     }
 
     async fn write(&self, command: Command) -> Result<Reply> {
@@ -104,222 +220,321 @@ impl Control {
             command,
             Command::Claim { .. } | Command::Complete { .. } | Command::CompletePrefix { .. }
         );
-        if worker && let Some(reply) = self.write_attempt(command.clone(), false).await? {
+        if worker && let Some(reply) = self.write_with_retry(command.clone(), false).await? {
             return Ok(reply);
         }
-        self.write_attempt(command, worker)
+        self.write_with_retry(command, worker)
             .await?
             .context("exclusive control transaction requested a retry")
     }
 
-    async fn write_attempt(&self, mut command: Command, exclusive: bool) -> Result<Option<Reply>> {
-        let mut client = self.pool.get().await?;
-        let tx = client.transaction().await?;
-        self.durability(&tx).await?;
-        let projection = projection::Projection::for_command(&command);
-        let claim = !exclusive && matches!(command, Command::Claim { .. });
-        let mut scope = (!exclusive).then(|| Scope::for_write(&command)).flatten();
-        let mut locked_owners = None;
-        let idle = projection.as_ref().and_then(|p| p.idle_check());
-        if claim {
-            let (field, reply) = idle.as_ref().expect("claim hint");
-            let mut owners = projection::Projection::owners(&tx, field).await?;
-            if owners.is_empty() {
-                tx.commit().await?;
-                client.release();
-                return Ok(Some(reply.clone()));
-            }
-            owners.sort_unstable();
-            scope = Some(Scope::streams(owners.clone()));
-            locked_owners = Some((field, owners));
-        } else if let Some((field, reply)) = idle {
-            let possible: bool = if matches!(projection, Some(projection::Projection::Barrier)) {
-                projection::Projection::checkpoint_ready(&tx, database_time(&tx).await?).await?
-            } else {
-                tx.query_one("SELECT EXISTS(SELECT 1 FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field=$1)", &[&field]).await?.get(0)
-            };
-            if !possible {
-                tx.commit().await?;
-                client.release();
-                return Ok(Some(reply));
+    async fn write_with_retry(&self, command: Command, exclusive: bool) -> Result<Option<Reply>> {
+        for attempt in 0..=MAX_PG_RETRIES {
+            let (result, can_retry_io) = self.write_attempt(command.clone(), exclusive).await;
+            match result {
+                Ok(reply) => return Ok(reply),
+                Err(err)
+                    if attempt < MAX_PG_RETRIES && is_retryable_pg_error(&err, can_retry_io) =>
+                {
+                    tracing::debug!(%err, attempt, "retrying transient PostgreSQL write error");
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
         }
-        transaction::lock(&tx, scope.as_ref()).await?;
-        let owners = if let Some((field, locked)) = locked_owners {
-            let owners = projection::Projection::owners(&tx, field).await?;
-            // A new owner can have a lease for this token. Validate the full candidate
-            // set under lock before granting or replaying, or retry under the global gate.
-            if owners
-                .iter()
-                .any(|name| locked.binary_search(name).is_err())
-            {
-                tx.rollback().await?;
-                client.release();
-                return Ok(None);
-            }
-            Some(owners)
-        } else {
-            None
-        };
-        let now = database_time(&tx).await?;
-        if let Command::Renew { work, .. } = &command {
-            let result = transaction::renew(&tx, work, now).await?;
-            tx.commit().await?;
-            client.release();
-            return Ok(Some(Reply::Unit(result)));
-        }
-        let projected = projection.is_some();
-        let batch_read = projection
-            .as_ref()
-            .and_then(projection::Projection::batch_read)
-            .or_else(|| {
-                matches!(
-                    &command,
-                    Command::Commit { .. } | Command::AdvanceWatermark { .. }
-                )
-                .then_some(BatchRead::Heads)
-            });
-        let projection::Projected {
-            mut old,
-            mut catalog,
-            relay,
-        } = if let Some(projection) = projection {
-            let Some(projected) = projection.load(&tx, now, owners, scope.is_some()).await? else {
-                tx.rollback().await?;
-                client.release();
-                return Ok(None);
-            };
-            projected
-        } else {
-            let mut old =
-                transaction::write_rows(&tx, scope.as_ref(), batch_read.is_some()).await?;
-            if let Some(read) = batch_read {
-                read.load(&tx, &mut old).await?;
-            }
-            let counts = if let Command::Commit { parts, .. } = &command {
-                batches::load_relays(&tx, &mut old, parts).await?;
-                receipts::for_commit(&tx, &mut old, parts).await?
-            } else {
-                vec![]
-            };
-            let mut catalog = Catalog::pg_unpack(&old)?;
-            for (name, count) in counts {
-                catalog.pg_receipt_count(&name, count)?;
-            }
-            projection::Projected {
-                old,
-                catalog,
-                relay: None,
-            }
-        };
-        let chunks = match &command {
-            Command::FinishRestore { source }
-                if catalog.pg_restore_offset(&source.stream) == Some(source.bytes) =>
-            {
-                Some(&source.stream)
-            }
-            Command::AppendRestore { source, offset, .. }
-                if catalog
-                    .pg_restore_offset(&source.stream)
-                    .is_some_and(|end| *offset < end) =>
-            {
-                Some(&source.stream)
-            }
-            _ => None,
-        };
-        if let Some(name) = chunks {
-            transaction::restore_chunks(&tx, &mut old, name).await?;
-            catalog = Catalog::pg_unpack(&old)?;
-        }
-        let now = now.max(catalog.pg_clock());
-        stamp(&mut command, now);
-        let empty = match &command {
-            Command::Claim { lane, token, .. } if !catalog.can_claim(*lane, token, now) => {
-                Some(Reply::Work(Box::new(None)))
-            }
-            Command::Reconcile { .. } if !catalog.needs_reconcile(now) => Some(Reply::Unit(Ok(()))),
-            Command::CheckpointBarrier { .. } if !catalog.checkpoint_due(now) => {
-                Some(Reply::Unit(Ok(())))
-            }
-            _ => None,
-        };
-        if let Some(reply) = empty {
-            tx.commit().await?;
-            client.release();
-            return Ok(Some(reply));
-        }
-        let epoch: i64 = tx
-            .query_one("SELECT nextval('rustflux_epoch')", &[])
-            .await?
-            .get(0);
-        let mut modified = match &command {
-            Command::Claim { lane, .. } => Some(catalog.pg_claim_timer_streams(*lane, now)),
-            Command::Configure { stream, .. } => Some([stream.clone()].into()),
-            _ => None,
-        };
-        let stored_plans = if batch_read.is_some() {
-            catalog.pg_stored_plans(&old)?
-        } else {
-            Default::default()
-        };
-        if projected && scope.is_some() {
-            // Only new wakes can be merged into the shared pool after applying a scoped command.
-            catalog.pg_take_warm();
-        }
-        let reply = catalog.apply(command, u64::try_from(epoch)?);
-        if let Some(modified) = &mut modified {
-            if let Reply::Work(work) = &reply
-                && let Some(work) = work.as_ref()
-            {
-                modified.insert(work.stream.clone());
-            }
-            catalog.pg_retain_streams(&mut old, modified);
-        }
-        if let Some((destination, key)) = relay
-            && matches!(reply, Reply::Unit(Ok(())))
-        {
-            receipts::release_relay(&tx, &destination, &key, now).await?;
-        }
-        if projected {
-            let garbage = catalog.pg_new_garbage(&old);
-            if scope.is_some() && !transaction::try_lock_objects(&tx, &garbage).await? {
-                tx.rollback().await?;
-                client.release();
-                return Ok(None);
-            }
-            projection::include_objects(&tx, &garbage, &mut old, &mut catalog).await?;
-        } else if scope.is_none() {
-            catalog.enforce_receipt_cap();
-        }
-        if scope.is_some() {
-            transaction::merge_wakes(&tx, &mut catalog).await?;
-        }
-        let rows = catalog.pg_pack(scope.is_none(), &stored_plans)?;
-        transaction::save(&tx, &old, rows, scope.is_some()).await?;
-        tx.commit().await?;
-        client.release();
-        Ok(Some(reply))
+        unreachable!("retry loop returns")
     }
 
-    async fn read<T>(
+    async fn write_attempt(
         &self,
-        scope: ReadScope<'_>,
-        read: impl FnOnce(&Catalog, u64) -> T,
-    ) -> Result<T> {
-        let mut client = self.pool.get().await?;
-        let tx = client
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .await?;
-        let now = database_time(&tx).await?;
-        let rows = transaction::read_rows(&tx, scope).await?;
-        let catalog = Catalog::pg_unpack(&rows)?;
-        let result = read(&catalog, now.max(catalog.pg_clock()));
-        tx.commit().await?;
-        client.release();
-        Ok(result)
+        mut command: Command,
+        exclusive: bool,
+    ) -> (Result<Option<Reply>>, bool) {
+        let mut conn = match self.pool.get().await {
+            Ok(conn) => conn,
+            Err(err) => return (Err(err), false),
+        };
+        let reused = conn.is_reused();
+        let mut committing = false;
+        let result: Result<Option<Reply>> = async {
+            let (client, stmts) = conn.split_mut();
+            let tx = client.transaction().await?;
+            self.durability(&tx, stmts).await?;
+            let projection = projection::Projection::for_command(&command);
+            let claim = !exclusive && matches!(command, Command::Claim { .. });
+            let mut scope = (!exclusive).then(|| Scope::for_write(&command)).flatten();
+            let mut locked_owners = None;
+            let idle = projection.as_ref().and_then(|p| p.idle_check());
+            if claim {
+                let (field, reply) = idle.as_ref().expect("claim hint");
+                let mut owners = projection::Projection::owners(&tx, stmts, field).await?;
+                if owners.is_empty() {
+                    tx.commit().await?;
+                    return Ok(Some(reply.clone()));
+                }
+                owners.sort_unstable();
+                scope = Some(Scope::streams(owners.clone()));
+                locked_owners = Some((field, owners));
+            } else if let Some((field, reply)) = idle {
+                let possible: bool = if matches!(projection, Some(projection::Projection::Barrier))
+                {
+                    let now = database_time(&tx, stmts).await?;
+                    projection::Projection::checkpoint_ready(&tx, stmts, now).await?
+                } else {
+                    let stmt = stmts.prepare(&tx, SQL_IDLE_HINT).await?;
+                    tx.query_one(&stmt, &[&field]).await?.get(0)
+                };
+                if !possible {
+                    tx.commit().await?;
+                    return Ok(Some(reply));
+                }
+            }
+            transaction::lock(&tx, stmts, scope.as_ref()).await?;
+            let owners = if let Some((field, locked)) = locked_owners {
+                let owners = projection::Projection::owners(&tx, stmts, field).await?;
+                // A new owner can have a lease for this token. Validate the full candidate
+                // set under lock before granting or replaying, or retry under the global gate.
+                if owners
+                    .iter()
+                    .any(|name| locked.binary_search(name).is_err())
+                {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                Some(owners)
+            } else {
+                None
+            };
+            let time_stmt = stmts.prepare(&tx, SQL_DATABASE_TIME).await?;
+            if let Command::Renew { work, .. } = &command {
+                let select_stmt = transaction::prepare_renew_select(&tx, stmts).await?;
+                let (now, row) = tokio::try_join!(query_database_time(&tx, &time_stmt), async {
+                    Ok::<_, anyhow::Error>(tx.query_opt(&select_stmt, &[&work.stream]).await?)
+                },)?;
+                let result = transaction::finish_renew(&tx, stmts, row, work, now).await?;
+                committing = true;
+                tx.commit().await?;
+                return Ok(Some(Reply::Unit(result)));
+            }
+            let projected = projection.is_some();
+            let batch_read = projection
+                .as_ref()
+                .and_then(projection::Projection::batch_read)
+                .or_else(|| {
+                    matches!(
+                        &command,
+                        Command::Commit { .. } | Command::AdvanceWatermark { .. }
+                    )
+                    .then_some(BatchRead::Heads)
+                });
+            let mut prefetched_epoch: Option<u64> = None;
+            let (
+                now,
+                projection::Projected {
+                    mut old,
+                    mut catalog,
+                    relay,
+                },
+            ) = if let Some(projection) = projection {
+                let Some(loaded) = projection
+                    .load(&tx, stmts, &time_stmt, owners, scope.is_some())
+                    .await?
+                else {
+                    tx.rollback().await?;
+                    return Ok(None);
+                };
+                loaded
+            } else {
+                let write_stmt = transaction::prepare_write_rows(
+                    &tx,
+                    stmts,
+                    scope.as_ref(),
+                    batch_read.is_some(),
+                )
+                .await?;
+                let (relays_q, receipts_q) = if let Command::Commit { parts, .. } = &command {
+                    (
+                        batches::prepare_relays(&tx, stmts, parts).await?,
+                        receipts::prepare_for_commit(&tx, stmts, parts).await?,
+                    )
+                } else {
+                    (None, None)
+                };
+                let epoch_stmt = if needs_epoch(&command) {
+                    Some(stmts.prepare(&tx, SQL_NEXT_EPOCH).await?)
+                } else {
+                    None
+                };
+                let (now, mut old, relay_rows, (receipt_rows, counts), epoch) = tokio::try_join!(
+                    query_database_time(&tx, &time_stmt),
+                    transaction::query_write_rows(&tx, &write_stmt, scope.as_ref()),
+                    batches::query_relays(&tx, relays_q.as_ref()),
+                    receipts::query_for_commit(&tx, receipts_q.as_ref()),
+                    async {
+                        match &epoch_stmt {
+                            Some(stmt) => {
+                                let value: i64 = tx.query_one(stmt, &[]).await?.get(0);
+                                Ok::<_, anyhow::Error>(Some(u64::try_from(value)?))
+                            }
+                            None => Ok(None),
+                        }
+                    },
+                )?;
+                prefetched_epoch = epoch;
+                old.extend(relay_rows);
+                old.extend(receipt_rows);
+                if let Some(read) = batch_read {
+                    read.load(&tx, stmts, &mut old).await?;
+                }
+                let mut catalog = Catalog::pg_unpack(&old)?;
+                for (name, count) in counts {
+                    catalog.pg_receipt_count(&name, count)?;
+                }
+                (
+                    now,
+                    projection::Projected {
+                        old,
+                        catalog,
+                        relay: None,
+                    },
+                )
+            };
+            let chunks = match &command {
+                Command::FinishRestore { source }
+                    if catalog.pg_restore_offset(&source.stream) == Some(source.bytes) =>
+                {
+                    Some(&source.stream)
+                }
+                Command::AppendRestore { source, offset, .. }
+                    if catalog
+                        .pg_restore_offset(&source.stream)
+                        .is_some_and(|end| *offset < end) =>
+                {
+                    Some(&source.stream)
+                }
+                _ => None,
+            };
+            if let Some(name) = chunks {
+                transaction::restore_chunks(&tx, &mut old, name).await?;
+                catalog = Catalog::pg_unpack(&old)?;
+            }
+            let now = now.max(catalog.pg_clock());
+            stamp(&mut command, now);
+            let empty = match &command {
+                Command::Claim { lane, token, .. } if !catalog.can_claim(*lane, token, now) => {
+                    Some(Reply::Work(Box::new(None)))
+                }
+                Command::Reconcile { .. } if !catalog.needs_reconcile(now) => {
+                    Some(Reply::Unit(Ok(())))
+                }
+                Command::CheckpointBarrier { .. } if !catalog.checkpoint_due(now) => {
+                    Some(Reply::Unit(Ok(())))
+                }
+                _ => None,
+            };
+            if let Some(reply) = empty {
+                tx.commit().await?;
+                return Ok(Some(reply));
+            }
+            let epoch = if let Some(epoch) = prefetched_epoch {
+                epoch
+            } else if needs_epoch(&command) {
+                let epoch_stmt = stmts.prepare(&tx, SQL_NEXT_EPOCH).await?;
+                let value: i64 = tx.query_one(&epoch_stmt, &[]).await?.get(0);
+                u64::try_from(value)?
+            } else {
+                0
+            };
+            let mut modified = match &command {
+                Command::Claim { lane, .. } => Some(catalog.pg_claim_timer_streams(*lane, now)),
+                Command::Configure { stream, .. } => Some([stream.clone()].into()),
+                _ => None,
+            };
+            let stored_plans = if batch_read.is_some() {
+                catalog.pg_stored_plans(&old)?
+            } else {
+                Default::default()
+            };
+            if projected && scope.is_some() {
+                // Only new wakes can be merged into the shared pool after applying a scoped command.
+                catalog.pg_take_warm();
+            }
+            let reply = catalog.apply(command, epoch);
+            if let Some(modified) = &mut modified {
+                if let Reply::Work(work) = &reply
+                    && let Some(work) = work.as_ref()
+                {
+                    modified.insert(work.stream.clone());
+                }
+                catalog.pg_retain_streams(&mut old, modified);
+            }
+            if let Some((destination, key)) = relay
+                && matches!(reply, Reply::Unit(Ok(())))
+            {
+                receipts::release_relay(&tx, &destination, &key, now).await?;
+            }
+            if projected {
+                let garbage = catalog.pg_new_garbage(&old);
+                if scope.is_some() && !transaction::try_lock_objects(&tx, stmts, &garbage).await? {
+                    tx.rollback().await?;
+                    return Ok(None);
+                }
+                projection::include_objects(&tx, stmts, &garbage, &mut old, &mut catalog).await?;
+            } else if scope.is_none() {
+                catalog.enforce_receipt_cap();
+            }
+            if scope.is_some() {
+                transaction::merge_wakes(&tx, &mut catalog).await?;
+            }
+            let packed = catalog.pg_pack(scope.is_none(), &stored_plans)?;
+            transaction::save(&tx, stmts, &old, packed, scope.is_some()).await?;
+            committing = true;
+            tx.commit().await?;
+            Ok(Some(reply))
+        }
+        .await;
+        if result.is_ok() {
+            conn.release();
+        }
+        (result, reused && !committing)
+    }
+
+    async fn read<T>(&self, scope: ReadScope<'_>, read: impl Fn(&Catalog, u64) -> T) -> Result<T> {
+        for attempt in 0..=MAX_PG_RETRIES {
+            let mut conn = self.pool.get().await?;
+            let reused = conn.is_reused();
+            let result: Result<T> = async {
+                let (client, stmts) = conn.split_mut();
+                let tx = client
+                    .build_transaction()
+                    .isolation_level(IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start()
+                    .await?;
+                let time_stmt = stmts.prepare(&tx, SQL_DATABASE_TIME).await?;
+                let rows_stmt = transaction::prepare_read_rows(&tx, stmts, scope).await?;
+                let (now, rows) = tokio::try_join!(
+                    query_database_time(&tx, &time_stmt),
+                    transaction::query_read_rows(&tx, &rows_stmt, scope),
+                )?;
+                let catalog = Catalog::pg_unpack(&rows)?;
+                let value = read(&catalog, now.max(catalog.pg_clock()));
+                tx.commit().await?;
+                Ok(value)
+            }
+            .await;
+            match result {
+                Ok(value) => {
+                    conn.release();
+                    return Ok(value);
+                }
+                Err(err) if attempt < MAX_PG_RETRIES && is_retryable_pg_error(&err, reused) => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns")
     }
 
     async fn admit(
@@ -328,29 +543,52 @@ impl Control {
         key: Option<&str>,
         digest: [u8; 32],
     ) -> Result<ResponseBody> {
-        let mut client = self.pool.get().await?;
-        let tx = client
-            .build_transaction()
-            .isolation_level(IsolationLevel::RepeatableRead)
-            .read_only(true)
-            .start()
-            .await?;
-        let now = database_time(&tx).await?;
-        let mut rows = receipts::admission(&tx, stream, key).await?;
-        let mut catalog = Catalog::pg_unpack(&rows)?;
-        if let Some(target) = catalog.route_target(stream) {
-            rows.extend(receipts::admission(&tx, target, None).await?);
-            catalog = Catalog::pg_unpack(&rows)?;
+        for attempt in 0..=MAX_PG_RETRIES {
+            let mut conn = self.pool.get().await?;
+            let reused = conn.is_reused();
+            let result: Result<ResponseBody> = async {
+                let (client, stmts) = conn.split_mut();
+                let tx = client
+                    .build_transaction()
+                    .isolation_level(IsolationLevel::RepeatableRead)
+                    .read_only(true)
+                    .start()
+                    .await?;
+                let time_stmt = stmts.prepare(&tx, SQL_DATABASE_TIME).await?;
+                let admit_stmt = receipts::prepare_admission(&tx, stmts).await?;
+                let (now, mut rows) = tokio::try_join!(
+                    query_database_time(&tx, &time_stmt),
+                    receipts::query_admission(&tx, &admit_stmt, stream, key),
+                )?;
+                let mut catalog = Catalog::pg_unpack(&rows)?;
+                if let Some(target) = catalog.route_target(stream) {
+                    rows.extend(receipts::query_admission(&tx, &admit_stmt, target, None).await?);
+                    catalog = Catalog::pg_unpack(&rows)?;
+                }
+                let result = if catalog.has_stream(stream)
+                    && receipts::full(&tx, stmts, &rows, stream, key, now.max(catalog.pg_clock()))
+                        .await?
+                {
+                    Err(Problem::Full)
+                } else {
+                    catalog.admit(stream, key, digest, now)
+                };
+                tx.commit().await?;
+                Ok(ResponseBody::Admit(result))
+            }
+            .await;
+            match result {
+                Ok(body) => {
+                    conn.release();
+                    return Ok(body);
+                }
+                Err(err) if attempt < MAX_PG_RETRIES && is_retryable_pg_error(&err, reused) => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let result = if receipts::full(&tx, &rows, stream, key, now.max(catalog.pg_clock())).await?
-        {
-            Err(Problem::Full)
-        } else {
-            catalog.admit(stream, key, digest, now)
-        };
-        tx.commit().await?;
-        client.release();
-        Ok(ResponseBody::Admit(result))
+        unreachable!("retry loop returns")
     }
 
     pub async fn request(&self, request: Request) -> Result<ResponseBody> {
@@ -374,18 +612,40 @@ impl Control {
                 digest,
             } => self.admit(&stream, key.as_deref(), digest).await,
             Request::CheckpointOrphans(objects) => {
-                let mut client = self.pool.get().await?;
-                let tx = client
-                    .build_transaction()
-                    .isolation_level(IsolationLevel::RepeatableRead)
-                    .read_only(true)
-                    .start()
-                    .await?;
-                database_time(&tx).await?;
-                let keys = references::orphans(&tx, objects).await?;
-                tx.commit().await?;
-                client.release();
-                Ok(ResponseBody::CheckpointOrphans(keys))
+                for attempt in 0..=MAX_PG_RETRIES {
+                    let mut conn = self.pool.get().await?;
+                    let reused = conn.is_reused();
+                    let result: Result<Vec<String>> = async {
+                        let (client, stmts) = conn.split_mut();
+                        let tx = client
+                            .build_transaction()
+                            .isolation_level(IsolationLevel::RepeatableRead)
+                            .read_only(true)
+                            .start()
+                            .await?;
+                        let time_stmt = stmts.prepare(&tx, SQL_DATABASE_TIME).await?;
+                        let (_, keys) = tokio::try_join!(
+                            query_database_time(&tx, &time_stmt),
+                            references::orphans(&tx, objects.clone()),
+                        )?;
+                        tx.commit().await?;
+                        Ok(keys)
+                    }
+                    .await;
+                    match result {
+                        Ok(keys) => {
+                            conn.release();
+                            return Ok(ResponseBody::CheckpointOrphans(keys));
+                        }
+                        Err(err)
+                            if attempt < MAX_PG_RETRIES && is_retryable_pg_error(&err, reused) =>
+                        {
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+                unreachable!("retry loop returns")
             }
         }
     }
@@ -428,7 +688,7 @@ impl Control {
         stop: &mut watch::Receiver<bool>,
         interval: &mut time::Interval,
     ) -> Result<()> {
-        let conn = self.pool.get().await?;
+        let mut conn = self.pool.get().await?;
         // Never return a session-level lock to the connection pool, including on cancellation.
         let elected: bool = conn
             .query_one("SELECT pg_try_advisory_lock(76439912021002)", &[])
@@ -441,14 +701,18 @@ impl Control {
         self.maintenance.store(true, Ordering::Release);
         while !*stop.borrow() {
             tokio::select! { _ = stop.changed() => break, _ = interval.tick() => {} }
-            let primary: bool = time::timeout(
-                Duration::from_secs(2),
-                conn.query_one("SELECT NOT pg_is_in_recovery()", &[]),
-            )
-            .await??
-            .get(0);
+            let row = time::timeout(Duration::from_secs(2), async {
+                let (client, stmts) = conn.split_mut();
+                let stmt = stmts.prepare_client(client, SQL_MAINTENANCE_POLL).await?;
+                Ok::<_, anyhow::Error>(client.query_one(&stmt, &[]).await?)
+            })
+            .await??;
+            let primary: bool = row.get(0);
+            let has_timers: bool = row.get(1);
             ensure!(primary, "maintenance connection is on a standby");
-            self.write(Command::Reconcile { now: 0 }).await?;
+            if has_timers {
+                self.write(Command::Reconcile { now: 0 }).await?;
+            }
         }
         Ok(())
     }
@@ -463,10 +727,28 @@ impl Control {
     }
 
     pub async fn pending_manifest_streams(&self) -> Result<Vec<String>> {
-        let client = self.pool.get().await?;
-        let rows=client.query("SELECT owner FROM rustflux_catalog_v1 WHERE kind=1 AND field='h:manifest' ORDER BY owner", &[]).await?;
-        client.release();
-        Ok(rows.into_iter().map(|row| row.get(0)).collect())
+        for attempt in 0..=MAX_PG_RETRIES {
+            let mut conn = self.pool.get().await?;
+            let reused = conn.is_reused();
+            let result: Result<Vec<String>> = async {
+                let (client, stmts) = conn.split_mut();
+                let stmt = stmts.prepare_client(client, SQL_PENDING_MANIFESTS).await?;
+                let rows = client.query(&stmt, &[]).await?;
+                Ok(rows.into_iter().map(|row| row.get(0)).collect())
+            }
+            .await;
+            match result {
+                Ok(streams) => {
+                    conn.release();
+                    return Ok(streams);
+                }
+                Err(err) if attempt < MAX_PG_RETRIES && is_retryable_pg_error(&err, reused) => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!("retry loop returns")
     }
     pub async fn pending_manifest(&self, stream: &str) -> Result<Option<Arc<Manifest>>> {
         self.read(ReadScope::Manifest(stream), |c, _| {
@@ -476,17 +758,14 @@ impl Control {
     }
 }
 
-async fn database_time(tx: &Transaction<'_>) -> Result<u64> {
+async fn database_time(tx: &Transaction<'_>, stmts: &mut StmtCache) -> Result<u64> {
+    let stmt = stmts.prepare(tx, SQL_DATABASE_TIME).await?;
+    query_database_time(tx, &stmt).await
+}
+
+pub(super) async fn query_database_time(tx: &Transaction<'_>, stmt: &Statement) -> Result<u64> {
     // An unrelated scoped commit may be ahead of wall time after a clock rollback.
-    let row = tx
-        .query_one(
-            "SELECT (EXTRACT(EPOCH FROM clock_timestamp())*1000)::bigint, NOT pg_is_in_recovery(),
-                (SELECT body FROM rustflux_catalog_v1 WHERE field='time'
-                    AND kind IN (1,2) ORDER BY length(body) DESC, body DESC LIMIT 1),
-                 (SELECT body FROM rustflux_catalog_v1 WHERE kind=0 AND owner='' AND field='clock')",
-            &[],
-        )
-        .await?;
+    let row = tx.query_one(stmt, &[]).await?;
     ensure!(
         row.get::<_, bool>(1),
         "control requires the PostgreSQL primary"

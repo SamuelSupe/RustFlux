@@ -36,10 +36,15 @@ impl Literal {
             data_type,
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         );
+        let is_bool = matches!(data_type, DataType::Boolean);
         ensure!(
             !(is_text && matches!(value, Value::Number(..))
                 || data_type.is_numeric() && matches!(value, Value::EscapedStringLiteral(_))),
             "cannot compare a number with text"
+        );
+        ensure!(
+            !(is_bool ^ matches!(value, Value::Boolean(_))),
+            "boolean values can only be compared with boolean columns"
         );
         let Value::Number(number, _) = &value else {
             return Ok(Self::Plain(value));
@@ -57,9 +62,20 @@ impl Literal {
             // An integer RHS would otherwise be rounded to Float16/Float32 by coercion.
             return Ok(Self::Double(number.clone()));
         }
-        if data_type.is_integer()
-            && (number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok())
-        {
+        // Only emit an uncast integer literal when DataFusion can coerce both operands
+        // losslessly without widening through Float64 (e.g. Int64 vs u64 > i64::MAX or UInt64 vs < 0).
+        let fits_lossless_int = match data_type {
+            DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32 => number.parse::<i64>().is_ok(),
+            DataType::UInt64 => number.parse::<u64>().is_ok(),
+            _ => false,
+        };
+        if fits_lossless_int {
             return Ok(Self::Plain(value));
         }
 

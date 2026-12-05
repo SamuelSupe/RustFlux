@@ -29,7 +29,7 @@ pub fn decompress(payload: &[u8], encoding: &str) -> Result<Option<Vec<u8>>> {
         "lz4" => Box::new(lz4_flex::frame::FrameDecoder::new(payload)),
         _ => bail!("unsupported content encoding"),
     };
-    let mut decoded = Vec::new();
+    let mut decoded = Vec::with_capacity(payload.len().saturating_mul(2).min(1024 * 1024));
     read.take((MAX_PAYLOAD_BYTES + 1) as u64)
         .read_to_end(&mut decoded)?;
     Ok(Some(decoded))
@@ -274,5 +274,25 @@ mod tests {
             decoded.iter().map(RecordBatch::num_rows).sum::<usize>(),
             4_200
         );
+    }
+
+    #[test]
+    fn raw_json_validation_accepts_nested_objects_and_rejects_non_objects() {
+        let valid = br#"{"a":1,"b":[true,null,{"c":"ok"}]}
+{"empty":{}}
+"#;
+        assert_eq!(count(valid, NDJSON, None).unwrap(), 2);
+        for invalid in [
+            b"[1,2,3]\n".as_slice(),
+            b"\"scalar\"\n",
+            b"123\n",
+            b"{\"unterminated\":1\n",
+            b"{\"a\":1}{\"b\":2}\n",
+            b"{\"nested\":[{\"bad\":\"\xff\"}]}\n",
+            br#"{"nested":["\ud800"]}"#,
+            br#"{"number":1e400}"#,
+        ] {
+            assert!(count(invalid, NDJSON, None).is_err(), "{invalid:?}");
+        }
     }
 }

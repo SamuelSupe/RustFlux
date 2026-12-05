@@ -223,53 +223,80 @@ pub async fn aggregate(
     previous: Option<(SchemaRef, Vec<RecordBatch>)>,
     max_state_bytes: usize,
 ) -> Result<opendal::Buffer> {
+    aggregate_batch(runtime, config, vec![inputs], previous, max_state_bytes).await
+}
+
+/// Reuse one DataFusion session for the window and enforce the checkpoint budget
+/// after each input so that grouping a lease cannot change which batch fails.
+pub async fn aggregate_batch(
+    runtime: Arc<RuntimeEnv>,
+    config: &Compute,
+    batch_inputs: Vec<Inputs>,
+    previous: Option<(SchemaRef, Vec<RecordBatch>)>,
+    max_state_bytes: usize,
+) -> Result<opendal::Buffer> {
     let spec = config
         .incremental
         .as_ref()
         .context("incremental spec missing")?;
-    // Reuse one SessionContext for both partial and merge SQL to avoid repeated registry setup.
+    let last = batch_inputs
+        .len()
+        .checked_sub(1)
+        .context("empty incremental lease")?;
     let ctx = session(runtime.clone());
-    let input_reservation = reserve_inputs(&runtime, &inputs)?;
-    let partial = plan_in(&ctx, inputs, &config.stages, &spec.partial_sql).await?;
-    let schema = state_schema(&partial);
-    let mut previous = match previous {
-        Some((previous_schema, batches)) => {
-            ensure!(
-                previous_schema == schema,
-                "incremental SQL is incompatible with the retained state schema"
-            );
-            batches
-        }
-        None => Vec::new(),
-    };
-    let mut partial = partial.execute_stream().await?;
-    let mut memory = StateMemory::default();
+    let mut state = previous;
     let limit = StatePhase::Materialize.limit(max_state_bytes);
-    for batch in &previous {
-        memory.observe(batch, limit)?;
-    }
-    while let Some(batch) = partial.try_next().await? {
-        memory.observe(&batch, limit)?;
-        previous.push(batch.with_schema(schema.clone())?);
-    }
-    drop(partial);
-    for name in std::iter::once("input")
-        .chain(config.inputs.keys().map(String::as_str))
-        .chain(config.stages.iter().map(|stage| stage.name.as_str()))
-    {
-        let _ = ctx.deregister_table(name);
-    }
-    drop(input_reservation);
 
-    let merge_inputs = Inputs::single(schema.clone(), previous);
-    let _merge_reservation = reserve_inputs(&runtime, &merge_inputs)?;
-    let merged = plan_in(&ctx, merge_inputs, &[], &spec.merge_sql).await?;
-    let mut merged = merged.execute_stream().await?;
-    let mut writer = crate::checkpoint::Encoder::new(schema.clone(), max_state_bytes)?;
-    while let Some(batch) = merged.try_next().await? {
-        writer.write(&batch.with_schema(schema.clone())?)?;
+    for (i, inputs) in batch_inputs.into_iter().enumerate() {
+        let input_reservation = reserve_inputs(&runtime, &inputs)?;
+        let partial = plan_in(&ctx, inputs, &config.stages, &spec.partial_sql).await?;
+        let step_schema = state_schema(&partial);
+        let mut combined = match state.take() {
+            Some((previous_schema, batches)) => {
+                ensure!(
+                    previous_schema == step_schema,
+                    "incremental SQL is incompatible with the retained state schema"
+                );
+                batches
+            }
+            None => Vec::new(),
+        };
+        let mut partial = partial.execute_stream().await?;
+        let mut memory = StateMemory::default();
+        for batch in &combined {
+            memory.observe(batch, limit)?;
+        }
+        while let Some(batch) = partial.try_next().await? {
+            memory.observe(&batch, limit)?;
+            combined.push(batch.with_schema(step_schema.clone())?);
+        }
+        drop(partial);
+        for name in std::iter::once("input")
+            .chain(config.inputs.keys().map(String::as_str))
+            .chain(config.stages.iter().map(|stage| stage.name.as_str()))
+        {
+            let _ = ctx.deregister_table(name);
+        }
+        drop(input_reservation);
+
+        let merge_inputs = Inputs::single(step_schema.clone(), combined);
+        let merge_reservation = reserve_inputs(&runtime, &merge_inputs)?;
+        let merged = plan_in(&ctx, merge_inputs, &[], &spec.merge_sql).await?;
+        let mut merged = merged.execute_stream().await?;
+        let mut writer = crate::checkpoint::Encoder::new(step_schema.clone(), max_state_bytes)?;
+        while let Some(batch) = merged.try_next().await? {
+            writer.write(&batch.with_schema(step_schema.clone())?)?;
+        }
+        drop(merged);
+        let _ = ctx.deregister_table("input");
+        drop(merge_reservation);
+        let encoded = writer.finish()?;
+        if i == last {
+            return Ok(encoded);
+        }
+        state = Some(crate::checkpoint::decode(encoded)?);
     }
-    writer.finish()
+    unreachable!("the last input returns its checkpoint")
 }
 
 #[derive(Default)]
@@ -372,7 +399,7 @@ struct LimitedOutput {
 impl LimitedOutput {
     fn new(limit: usize) -> Self {
         Self {
-            bytes: Vec::new(),
+            bytes: Vec::with_capacity(4096.min(limit)),
             limit,
         }
     }
@@ -450,6 +477,96 @@ mod tests {
         )])?;
         let error = memory.observe(&different, 8192).unwrap_err();
         assert_eq!(error.downcast::<StateLimit>()?.observed_bytes, 16_384);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn aggregate_batch_folds_multiple_inputs_in_one_session() -> Result<()> {
+        let mut config: Compute = serde_json::from_value(serde_json::json!({
+            "sql": "SELECT key, total FROM input ORDER BY key",
+            "window_ms": 60000,
+            "incremental": {
+                "partial_sql": "SELECT key, SUM(v) AS total FROM input GROUP BY key",
+                "merge_sql": "SELECT key, SUM(total) AS total FROM input GROUP BY key"
+            },
+            "schema": {"fields": [
+                {"name": "key", "data_type": "Utf8", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}},
+                {"name": "v", "data_type": "Int64", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}}
+            ]},
+            "sink": {"type": "object", "prefix": "out"}
+        }))?;
+        let rt = runtime()?;
+        let make_input = |rows: &[(&str, i64)]| -> Result<Inputs> {
+            let keys = Arc::new(datafusion::arrow::array::StringArray::from(
+                rows.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            ));
+            let vals = Arc::new(Int64Array::from(
+                rows.iter().map(|(_, v)| *v).collect::<Vec<_>>(),
+            ));
+            let batch = RecordBatch::try_from_iter([("key", keys as _), ("v", vals as _)])?;
+            Ok(Inputs::single(batch.schema(), vec![batch]))
+        };
+        let encoded = aggregate_batch(
+            rt.clone(),
+            &config,
+            vec![
+                make_input(&[("a", 10), ("b", 2)])?,
+                make_input(&[("a", 5), ("c", 7)])?,
+                make_input(&[("b", 8)])?,
+            ],
+            None,
+            1024 * 1024,
+        )
+        .await?;
+        let (schema, batches) = crate::checkpoint::decode(encoded)?;
+        let out = run(
+            rt.clone(),
+            Inputs::single(schema, batches),
+            &[],
+            &config.sql,
+        )
+        .await?;
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&out)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(
+            lines,
+            vec![
+                serde_json::json!({"key": "a", "total": 15}),
+                serde_json::json!({"key": "b", "total": 10}),
+                serde_json::json!({"key": "c", "total": 7}),
+            ]
+        );
+
+        // A later batch can shrink the state, but the first batch still has its own budget.
+        let spec = config
+            .incremental
+            .as_mut()
+            .context("incremental test configuration")?;
+        spec.partial_sql = "SELECT key, v AS total FROM input".into();
+        spec.merge_sql =
+            "SELECT key, total FROM input WHERE (SELECT MIN(total) FROM input) >= 0".into();
+        let key = "x".repeat(6144);
+        let error = aggregate_batch(
+            rt,
+            &config,
+            vec![make_input(&[(&key, 1)])?, make_input(&[("stop", -1)])?],
+            None,
+            4096,
+        )
+        .await
+        .expect_err("first checkpoint must exceed the encoded state budget");
+        assert!(
+            matches!(
+                error.downcast_ref::<StateLimit>(),
+                Some(StateLimit {
+                    phase: StatePhase::Encode,
+                    ..
+                })
+            ),
+            "{error:#}"
+        );
         Ok(())
     }
 }

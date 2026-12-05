@@ -30,7 +30,9 @@ BEGIN
         NEW.wal_live := NEW.upload_until IS NOT NULL OR doc->>'references' IS NOT NULL;
     ELSIF (NEW.kind=1 AND (NEW.field='0' OR NEW.field LIKE 'i:%'
             OR NEW.field LIKE 'b:%' OR NEW.field LIKE 'w:%')) OR (NEW.kind=0 AND NEW.field='restore') THEN
-        NEW.refs_dirty := true;
+        IF current_setting('rustflux.inline_refs', true) IS DISTINCT FROM 'on' THEN
+            NEW.refs_dirty := true;
+        END IF;
     END IF;
     RETURN NEW;
 END $$;

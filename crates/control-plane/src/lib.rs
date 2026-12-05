@@ -136,15 +136,21 @@ impl Client {
 
     pub async fn request(&self, request: Request) -> Result<ResponseBody> {
         let count = self.inner.urls.len();
-        let start = self.inner.preferred.load(Ordering::Relaxed) % count;
+        let start = if let Some((local_url, _)) = &self.inner.local
+            && let Some(local_idx) = self.inner.urls.iter().position(|url| url == local_url)
+        {
+            local_idx
+        } else if count > 1 {
+            // Control replicas are stateless peers backed by PostgreSQL; spread traffic evenly.
+            self.inner.preferred.fetch_add(1, Ordering::Relaxed) % count
+        } else {
+            0
+        };
         let mut last = anyhow!("no control endpoint available");
         for offset in 0..count {
             let index = (start + offset) % count;
             match self.send(&self.inner.urls[index], &request).await {
-                Ok(response) => {
-                    self.inner.preferred.store(index, Ordering::Relaxed);
-                    return Ok(response);
-                }
+                Ok(response) => return Ok(response),
                 Err(err) => last = err,
             }
         }
@@ -152,10 +158,16 @@ impl Client {
     }
 
     async fn send(&self, base: &str, request: &Request) -> Result<ResponseBody> {
-        let timeout = if matches!(request, Request::Write(Command::FinishRestore { .. })) {
-            Duration::from_secs(60)
-        } else {
-            Duration::from_secs(2)
+        let timeout = match request {
+            Request::Write(Command::FinishRestore { .. }) => Duration::from_secs(60),
+            Request::Write(
+                Command::Commit { .. }
+                | Command::Complete { .. }
+                | Command::CompletePrefix { .. }
+                | Command::CheckpointBarrier { .. }
+                | Command::Collect { .. },
+            ) => Duration::from_secs(5),
+            _ => Duration::from_secs(2),
         };
         if let Some((url, control)) = &self.inner.local
             && base == url
@@ -188,4 +200,54 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn client_balances_across_stateless_endpoints_and_fails_over() -> Result<()> {
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let hits_b = Arc::new(AtomicUsize::new(0));
+        let make_server = |hits: Arc<AtomicUsize>, fail_first: bool| async move {
+            let app = Router::new().route(
+                "/_control",
+                post(move || {
+                    let hits = hits.clone();
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::AcqRel);
+                        if fail_first && n == 0 {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        Json(ResponseBody::Status(Box::new(None))).into_response()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let handle = tokio::spawn(async move { axum::serve(listener, app).await });
+            (url, handle)
+        };
+        let (url_a, srv_a) = make_server(hits_a.clone(), true).await;
+        let (url_b, srv_b) = make_server(hits_b.clone(), false).await;
+
+        let client = Client::new(
+            reqwest::Client::new(),
+            vec![url_a, url_b],
+            "test-token-123456".into(),
+        );
+        // 4 requests: first hits A (503) -> fails over to B; remaining 3 round-robin across A and B.
+        for _ in 0..4 {
+            assert!(matches!(
+                client.request(Request::Status("s".into())).await?,
+                ResponseBody::Status(s) if s.is_none()
+            ));
+        }
+        srv_a.abort();
+        srv_b.abort();
+        assert!(hits_a.load(Ordering::Acquire) >= 2);
+        assert!(hits_b.load(Ordering::Acquire) >= 2);
+        Ok(())
+    }
 }
