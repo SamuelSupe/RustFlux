@@ -1,6 +1,6 @@
 use super::transaction::rows;
 use crate::{
-    Part, relay_key,
+    CheckpointReceipt, DEDUP_MS, Part, relay_key,
     state::pg_rows::{MAX_STREAM_DEDUP_ENTRIES as CAP, Rows},
 };
 use anyhow::Result;
@@ -9,6 +9,34 @@ use tokio_postgres::Transaction;
 
 fn field(key: &str) -> Result<String> {
     Ok(format!("d:{}", serde_json::to_string(key)?))
+}
+
+// The source completion and the destination receipt update use the same transaction.
+// Access the receipt by primary key, independently of the destination's backlog.
+pub(super) async fn release_relay(
+    tx: &Transaction<'_>,
+    destination: &str,
+    key: &str,
+    now: u64,
+) -> Result<()> {
+    let field = field(key)?;
+    let Some(row) = tx
+        .query_opt(
+            "SELECT body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=$1 AND field=$2",
+            &[&destination, &field],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let mut receipt: CheckpointReceipt = serde_json::from_slice(row.get(0))?;
+    receipt.until = now + DEDUP_MS;
+    tx.execute(
+        "UPDATE rustflux_catalog_v1 SET body=$1 WHERE kind=1 AND owner=$2 AND field=$3",
+        &[&serde_json::to_vec(&receipt)?, &destination, &field],
+    )
+    .await?;
+    Ok(())
 }
 
 // Entity locks cover both the count and the selected keys until the delta is durable.

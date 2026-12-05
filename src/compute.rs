@@ -151,7 +151,11 @@ async fn plan_in(
     Ok(ctx.sql_with_options(query, options).await?)
 }
 
-pub async fn validate(runtime: Arc<RuntimeEnv>, config: &Compute) -> Result<()> {
+pub async fn validate(
+    runtime: Arc<RuntimeEnv>,
+    config: &mut Compute,
+    dql: Option<(&str, &str)>,
+) -> Result<()> {
     ensure!(
         config.stages.len() <= 16 && config.inputs.len() <= 8,
         "at most 16 stages and 8 additional inputs are supported"
@@ -165,6 +169,10 @@ pub async fn validate(runtime: Arc<RuntimeEnv>, config: &Compute) -> Result<()> 
         "incremental aggregation requires a single input"
     );
     let inputs = Inputs::new(config)?;
+    if let Some((stream, query)) = dql {
+        config.sql = crate::dql::compile(stream, query, inputs.schema(None)?.as_ref())
+            .context("compute.dql")?;
+    }
     if let Some(incremental) = &config.incremental {
         let partial = plan(
             runtime.clone(),

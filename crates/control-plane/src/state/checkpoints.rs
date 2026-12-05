@@ -281,24 +281,30 @@ fn unpin(pins: &mut BTreeMap<String, usize>, objects: BTreeSet<String>) {
 
 impl Stream {
     pub(super) fn checkpoint_due(&self, now: u64) -> bool {
+        self.checkpoint_ready_at().is_some_and(|at| at <= now)
+    }
+
+    pub(super) fn checkpoint_ready_at(&self) -> Option<u64> {
         if self
             .job
             .as_ref()
             .is_some_and(|job| matches!(job.phase, JobPhase::Suspended { .. }))
         {
-            return false;
+            return None;
         }
         let checkpoints = &self.checkpoints;
-        checkpoints.pending.is_none()
-            && (self.needs_final_checkpoint()
-                || match &checkpoints.published {
-                    Some(previous) => {
-                        checkpoints.dirty
-                            && now.saturating_sub(previous.reference.captured_at)
-                                >= CHECKPOINT_INTERVAL_MS
-                    }
-                    None => checkpoints.dirty || self.config.pipeline.compute.is_some(),
-                })
+        if checkpoints.pending.is_some() {
+            return None;
+        }
+        match &checkpoints.published {
+            _ if self.needs_final_checkpoint() => Some(0),
+            Some(previous) if checkpoints.dirty => previous
+                .reference
+                .captured_at
+                .checked_add(CHECKPOINT_INTERVAL_MS),
+            None if checkpoints.dirty || self.config.pipeline.compute.is_some() => Some(0),
+            _ => None,
+        }
     }
 
     fn checkpoint(&self, name: &str, now: u64, epoch: u64, final_cut: bool) -> Manifest {

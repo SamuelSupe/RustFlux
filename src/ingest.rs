@@ -33,6 +33,7 @@ use crate::{payload, storage};
 const GROUP_BYTES: usize = 8 * 1024 * 1024;
 const GROUP_WAIT: Duration = Duration::from_millis(200);
 const GROUP_IDLE: Duration = Duration::from_millis(20);
+const GROUP_BUSY_IDLE: Duration = Duration::from_millis(70);
 const HOT_SHARD_REQUESTS: usize = 16;
 const GROUP_REQUESTS: usize = 64;
 const UPLOADS: usize = 4;
@@ -82,8 +83,31 @@ impl CachedPipeline {
         })
     }
 
-    fn schema_for(&self, source: Option<&str>) -> ApiResult<Option<SchemaRef>> {
-        if self.config.pipeline.compute.is_some() {
+    fn schema_for(
+        &self,
+        source: Option<&str>,
+        partitioned: bool,
+        timestamped: bool,
+        routes: bool,
+    ) -> ApiResult<Option<SchemaRef>> {
+        if routes && !partitioned {
+            return Err(ApiError::invalid("stream routes require X-Partition-Key"));
+        }
+        if let Some(compute) = &self.config.pipeline.compute {
+            if compute.event_time && !timestamped {
+                return Err(ApiError::invalid(
+                    "event-time pipelines require X-Event-Time-Ms",
+                ));
+            }
+            if !partitioned
+                && self.config.pipeline.shards > 1
+                && !compute.global_window
+                && !compute.inputs.is_empty()
+            {
+                return Err(ApiError::invalid(
+                    "multi-input pipelines require X-Partition-Key",
+                ));
+            }
             match source {
                 Some(name) => self
                     .named_schemas
@@ -93,6 +117,8 @@ impl CachedPipeline {
                     .ok_or_else(|| ApiError::invalid("unknown input source")),
                 None => Ok(self.compute_schema.clone()),
             }
+        } else if source.is_some() {
+            Err(ApiError::invalid("unknown input source"))
         } else {
             Ok(self.routed_schema.clone())
         }
@@ -314,6 +340,7 @@ pub async fn handle(
     let mut capacity = Some(capacity);
     let mut request_slot = Some(request_slot);
     let mut cached_only = idem.is_none();
+    let mut rejected_revision = None;
     for attempt in 0..2 {
         let (entry, from_cache) =
             if cached_only && let Some(cached) = ingest.cached_pipeline(&stream) {
@@ -349,11 +376,10 @@ pub async fn handle(
                 (entry, false)
             };
         let config = &entry.config;
-        let compute = config.pipeline.compute.as_ref();
-        if compute.is_some_and(|compute| compute.event_time) && event_time_ms.is_none() {
-            return Err(ApiError::invalid(
-                "event-time pipelines require X-Event-Time-Ms",
-            ));
+        if let Some((revision, error)) = rejected_revision.take()
+            && revision == config.revision
+        {
+            return Err(error);
         }
         let routes = config
             .pipeline
@@ -361,20 +387,61 @@ pub async fn handle(
             .as_ref()
             .and_then(Sink::stream_input)
             .is_some();
-        if routes && partition.is_none() {
-            return Err(ApiError::invalid("stream routes require X-Partition-Key"));
-        }
-        if partition.is_none()
-            && config.pipeline.shards > 1
-            && compute.is_some_and(|compute| !compute.global_window && !compute.inputs.is_empty())
-        {
-            return Err(ApiError::invalid(
-                "multi-input pipelines require X-Partition-Key",
-            ));
-        }
-        if compute.is_none() && source.is_some() {
-            return Err(ApiError::invalid("unknown input source"));
-        }
+        let validated = match entry.schema_for(
+            source.as_deref(),
+            partition.is_some(),
+            event_time_ms.is_some(),
+            routes,
+        ) {
+            Ok(schema) => {
+                let held_capacity = match capacity.take() {
+                    Some(permit) => permit,
+                    None => ingest
+                        .queue_kib
+                        .clone()
+                        .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
+                        .map_err(|_| ApiError::busy())?,
+                };
+                let held_slot = match request_slot.take() {
+                    Some(permit) => permit,
+                    None => ingest
+                        .bodies
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| ApiError::busy())?,
+                };
+                let body = body.clone();
+                let kind = kind.clone();
+                // Retain both permits while decoding, even if the HTTP request is canceled.
+                let (records, held_capacity, held_slot) = tokio::task::spawn_blocking(move || {
+                    (
+                        payload::count(&body, &kind, schema),
+                        held_capacity,
+                        held_slot,
+                    )
+                })
+                .await
+                .map_err(|err| ApiError::unavailable(err.into()))?;
+                match records {
+                    Ok(records) => Ok((records, held_capacity, held_slot)),
+                    Err(err) => {
+                        capacity = Some(held_capacity);
+                        request_slot = Some(held_slot);
+                        Err(ApiError::invalid(err.to_string()))
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let (records, held_capacity, held_slot) = match validated {
+            Ok(valid) => valid,
+            Err(error) if from_cache => {
+                rejected_revision = Some((config.revision, error));
+                cached_only = false;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let shard_key = partition.as_ref().map_or_else(
             || ingest.round_robin.fetch_add(1, Ordering::Relaxed),
             |key| {
@@ -386,28 +453,6 @@ pub async fn handle(
             },
         );
         let shard = (shard_key % u64::from(config.pipeline.shards)) as u16;
-        let schema = entry.schema_for(source.as_deref())?;
-        let held_capacity = match capacity.take() {
-            Some(permit) => permit,
-            None => ingest
-                .queue_kib
-                .clone()
-                .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
-                .map_err(|_| ApiError::busy())?,
-        };
-        let held_slot = request_slot.take();
-        let (records, held_capacity, held_slot) = {
-            let body = body.clone();
-            let kind = kind.clone();
-            // Canceled HTTP requests must retain the admission slots until decoding completes.
-            tokio::task::spawn_blocking(move || {
-                payload::count(&body, &kind, schema)
-                    .map(|records| (records, held_capacity, held_slot))
-            })
-            .await
-            .map_err(|err| ApiError::unavailable(err.into()))?
-            .map_err(|err| ApiError::invalid(err.to_string()))?
-        };
         let part = Part {
             stream: stream.clone(),
             revision: config.revision,
@@ -453,7 +498,7 @@ pub async fn handle(
             Ok(receipt) => {
                 return Ok((StatusCode::ACCEPTED, Json(receipt)));
             }
-            Err(Problem::StalePipeline) if from_cache && attempt == 0 => {
+            Err(Problem::StalePipeline) if attempt == 0 => {
                 ingest.invalidate_stream(&stream);
                 cached_only = false;
                 continue;
@@ -491,7 +536,17 @@ fn too_large() -> ApiError {
 impl Batcher {
     pub async fn run(mut self) {
         let mut uploads = JoinSet::new();
+        let mut last_received = None;
         while let Some(first) = self.rx.recv().await {
+            let received = Instant::now();
+            let mut idle = if last_received
+                .is_some_and(|last| received.duration_since(last) < GROUP_BUSY_IDLE)
+            {
+                GROUP_BUSY_IDLE
+            } else {
+                GROUP_IDLE
+            };
+            last_received = Some(received);
             while uploads.len() >= UPLOADS {
                 join_upload(uploads.join_next().await);
             }
@@ -507,8 +562,10 @@ impl Batcher {
                         let Some(next) = next else { break; };
                         bytes += next.body.len();
                         group.push(next);
+                        last_received = Some(Instant::now());
+                        idle = GROUP_BUSY_IDLE;
                     }
-                    _ = tokio::time::sleep(GROUP_IDLE), if !wait_for_full_group => {
+                    _ = tokio::time::sleep(idle), if !wait_for_full_group => {
                         let shards = group.iter().map(|q| (q.part.stream.as_str(), q.part.shard));
                         if !has_hot_shard(shards) {
                             break;

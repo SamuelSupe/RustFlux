@@ -1,0 +1,19 @@
+{
+  "shards": 1,
+  "parallelism": 1,
+  "raw": { "type": "object", "prefix": "raw" },
+  "compute": {
+    "sink": { "type": "object", "prefix": "aggregates" },
+    "window_ms": 60000,
+    "event_time": true,
+    "schema": {
+      "fields": [
+        { "name": "service", "data_type": "Utf8", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {} },
+        { "name": "status", "data_type": "Int64", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {} },
+        { "name": "latency_ms", "data_type": "Int64", "nullable": true, "dict_id": 0, "dict_is_ordered": false, "metadata": {} }
+      ],
+      "metadata": {}
+    },
+    "dql": "L::dql_logs:(count(*) AS errors, avg(latency_ms) AS avg_ms) {status >= 500} BY service"
+  }
+}

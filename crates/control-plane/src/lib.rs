@@ -75,7 +75,6 @@ fn stamp(command: &mut Command, now: u64) {
         }
         Command::Prepare { now: time, .. }
         | Command::Claim { now: time, .. }
-        | Command::Renew { now: time, .. }
         | Command::CompletePrefix { now: time, .. }
         | Command::Complete { now: time, .. }
         | Command::RecoverCompute { now: time, .. }

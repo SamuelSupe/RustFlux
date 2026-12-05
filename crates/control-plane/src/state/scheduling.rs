@@ -106,6 +106,15 @@ impl Catalog {
             || self.candidate(lane, now).is_some()
     }
 
+    pub(crate) fn pg_raw_claim_shard(&self, token: &str, now: u64) -> Option<(&str, u16)> {
+        self.existing_lease(Lane::Raw, token, now)
+            .map(|(stream, shard, ..)| (stream, shard))
+            .or_else(|| {
+                self.candidate(Lane::Raw, now)
+                    .map(|(stream, shard, _)| (stream, shard))
+            })
+    }
+
     fn candidate(&self, lane: Lane, now: u64) -> Option<(&str, u16, Target)> {
         let mut best: Option<(&str, u16, Target)> = None;
         let mut best_stream_claim = u64::MAX;
@@ -239,19 +248,25 @@ impl Catalog {
 
     pub(super) fn renew(&mut self, work: WorkId, now: u64) -> Outcome<()> {
         let now = self.record_time(now);
-        let lease = self
-            .streams
+        self.streams
             .get_mut(&work.stream)
-            .and_then(|stream| stream.shards.get_mut(&work.shard))
+            .ok_or(Problem::Expired)?
+            .renew(&work, now)
+    }
+}
+
+impl Stream {
+    pub(super) fn renew(&mut self, work: &WorkId, now: u64) -> Outcome<()> {
+        let lease = self
+            .shards
+            .get_mut(&work.shard)
             .and_then(|shard| shard.progress_mut(work.lane).lease.as_mut())
             .filter(|lease| lease.renewable && lease.id == work.lease_id && lease.until > now)
             .ok_or(Problem::Expired)?;
         lease.until = now + COMPUTE_LEASE_MS;
         Ok(())
     }
-}
 
-impl Stream {
     fn active_compute(&self, now: u64) -> usize {
         self.shards
             .values()

@@ -62,14 +62,19 @@ impl Worker {
 
     async fn attempt(&self, mut work: Work) {
         let id = control_plane::WorkId::from(&work);
-        let command = tokio::select! {
-            command = self.execute_lease(&mut work) => command,
+        let completion = async {
+            let command = self.execute_lease(&mut work).await;
+            self.control.write(command).await
+        };
+        let result = tokio::select! {
+            biased;
+            result = completion => result,
             () = self.renew_until_expired(&id) => {
                 tracing::debug!(stream = %id.stream, shard = id.shard, lane = ?id.lane, "worker lease lost");
                 return;
             }
         };
-        match self.control.write(command).await {
+        match result {
             Ok(Reply::Unit(Ok(()))) => {}
             Ok(reply) => tracing::debug!(?reply, "worker lease no longer current"),
             Err(error) => tracing::warn!(%error, "could not commit worker progress"),
@@ -834,4 +839,115 @@ pub async fn warm_heartbeat(control: Client, slots: u16, mut stop: watch::Receiv
             now: 0,
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, extract::State, routing::post};
+    use control_plane::{Receipt, Request, ResponseBody};
+    use sha2::{Digest, Sha256};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn worker_renews_lease_while_delivery_acknowledgement_is_pending() -> Result<()> {
+        let renewed = Arc::new(Notify::new());
+        let acknowledged = Arc::new(AtomicBool::new(false));
+        let app = Router::new()
+            .route(
+                "/sink",
+                post(|| async {
+                    tokio::time::sleep(Duration::from_millis(1250)).await;
+                }),
+            )
+            .route(
+                "/_control",
+                post(
+                    |State((renewed, ack)): State<(Arc<Notify>, Arc<AtomicBool>)>,
+                     Json(request): Json<Request>| async move {
+                        let result = match request {
+                            Request::Write(Command::Renew { .. }) => {
+                                renewed.notify_one();
+                                Ok(())
+                            }
+                            Request::Write(Command::Complete { success: true, .. }) => {
+                                tokio::time::timeout(
+                                    Duration::from_millis(1750),
+                                    renewed.notified(),
+                                )
+                                .await
+                                .map_err(|_| Problem::Expired)
+                                .map(|()| {
+                                    ack.store(true, Ordering::Release);
+                                })
+                            }
+                            _ => Err(Problem::Invalid),
+                        };
+                        Json(ResponseBody::Write(Reply::Unit(result)))
+                    },
+                ),
+            )
+            .with_state((renewed, acknowledged.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let store = Operator::new(opendal::services::Memory::default())?.finish();
+        let payload = b"{\"value\":1}\n";
+        let encoded = zstd::stream::encode_all(payload.as_slice(), 1)?;
+        let frame = wal_format::Frame {
+            offset: 0,
+            length: encoded.len() as u64,
+            original_len: payload.len() as u64,
+            sha256: Sha256::digest(payload).into(),
+        };
+        store.write("test-input", encoded).await?;
+        let http = reqwest::Client::new();
+        let worker = Worker {
+            control: Client::new(http.clone(), vec![url.clone()], "test-only".into()),
+            store,
+            sink_http: http.clone(),
+            http,
+            runtime: Arc::new(RuntimeEnv::default()),
+            ingest_url: None,
+            internal_token: "test-only".into(),
+        };
+        let work = Work {
+            stream: "source".into(),
+            shard: 0,
+            lane: Lane::Raw,
+            lease_id: 1,
+            task: Task::Raw {
+                data: Data {
+                    object: "test-input".into(),
+                    content_type: NDJSON.into(),
+                    frame,
+                    schema_version: None,
+                    event_time_ms: None,
+                    source: None,
+                    partition: None,
+                    receipt: Receipt {
+                        stream_id: "source".into(),
+                        batch_id: "batch".into(),
+                        seq_start: 1,
+                        seq_end: 1,
+                        record_count: 1,
+                    },
+                },
+                sink: Sink::Http {
+                    url: format!("{url}/sink"),
+                },
+            },
+            following: Vec::new(),
+            fresh: true,
+        };
+        let result = tokio::time::timeout(Duration::from_secs(6), worker.attempt(work)).await;
+        server.abort();
+        result?;
+        assert!(
+            acknowledged.load(Ordering::Acquire),
+            "control requires a renewal before it can acknowledge delivery"
+        );
+        Ok(())
+    }
 }

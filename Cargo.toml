@@ -3,7 +3,7 @@ members = ["crates/control-plane", "crates/wal-format"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.97"
 
@@ -31,12 +31,13 @@ axum.workspace = true
 bytes.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 arrow-schema = { version = "59", features = ["serde"] }
+bigdecimal = "0.4"
 control-plane = { path = "crates/control-plane" }
 datafusion = { version = "=55.2.0", default-features = false, features = ["sql"] }
 futures = "0.3"

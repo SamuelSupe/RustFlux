@@ -1,8 +1,8 @@
 use crate::{
-    Command,
+    Command, Outcome, Problem, WorkId,
     state::{
         Catalog,
-        pg_rows::{GLOBAL, Rows},
+        pg_rows::{GLOBAL, Rows, STREAM, renew_header},
     },
     warm_pool::WarmPool,
 };
@@ -17,8 +17,12 @@ pub(super) struct Scope {
 
 impl Scope {
     pub(super) fn stream(name: &str) -> Self {
+        Self::streams(vec![name.to_owned()])
+    }
+
+    pub(super) fn streams(streams: Vec<String>) -> Self {
         Self {
-            streams: vec![name.to_owned()],
+            streams,
             objects: Vec::new(),
         }
     }
@@ -44,10 +48,28 @@ impl Scope {
                     objects: vec![object.clone()],
                 })
             }
-            Command::Renew { work, .. } => Some(Self::stream(&work.stream)),
+            Command::Renew { work, .. }
+            | Command::Complete { work, .. }
+            | Command::CompletePrefix { work, .. } => Some(Self::stream(&work.stream)),
+            Command::AdvanceWatermark { stream, .. } => Some(Self::stream(stream)),
             _ => None,
         }
     }
+}
+
+pub(super) async fn try_lock_objects(tx: &Transaction<'_>, names: &[String]) -> Result<bool> {
+    if names.is_empty() {
+        return Ok(true);
+    }
+    // Completion discovers objects after locking the stream. Never wait in reverse order.
+    Ok(tx
+        .query_one(
+            "SELECT bool_and(pg_try_advisory_xact_lock(764399, id))
+             FROM (SELECT DISTINCT hashtext(k) AS id FROM unnest($1::text[]) k ORDER BY id) keys",
+            &[&names],
+        )
+        .await?
+        .get(0))
 }
 
 // A shared gate permits unrelated ingest transactions. Cross-stream operations such as
@@ -69,6 +91,7 @@ pub(super) async fn lock(tx: &Transaction<'_>, scope: Option<&Scope>) -> Result<
 
 pub(super) enum ReadScope<'a> {
     Stream(&'a str),
+    Isolation(&'a str, u64),
     Manifest(&'a str),
     Metrics,
 }
@@ -79,6 +102,10 @@ pub(super) async fn read_rows(tx: &Transaction<'_>, scope: ReadScope<'_>) -> Res
             "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
              (kind=1 AND owner=$1 AND field NOT LIKE 'd:%') OR (kind=0 AND owner='' AND field='clock')",
             &[&name]).await?,
+        ReadScope::Isolation(name, failure_id) => tx.query(
+            "SELECT kind,owner,field,body FROM rustflux_catalog_v1
+             WHERE kind=1 AND owner=$1 AND (field='0' OR field=$2)",
+            &[&name, &format!("i:{failure_id}")]).await?,
         ReadScope::Manifest(name) => tx.query(
             "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=$1 AND field='0'",
             &[&name]).await?,
@@ -90,7 +117,11 @@ pub(super) async fn read_rows(tx: &Transaction<'_>, scope: ReadScope<'_>) -> Res
     Ok(rows(data))
 }
 
-pub(super) async fn write_rows(tx: &Transaction<'_>, scope: Option<&Scope>) -> Result<Rows> {
+pub(super) async fn write_rows(
+    tx: &Transaction<'_>,
+    scope: Option<&Scope>,
+    bounded_batches: bool,
+) -> Result<Rows> {
     let Some(scope) = scope else {
         return Ok(rows(
             tx.query(
@@ -100,22 +131,47 @@ pub(super) async fn write_rows(tx: &Transaction<'_>, scope: Option<&Scope>) -> R
             .await?,
         ));
     };
-    let data = rows(
-        tx.query(
-            "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
+    let query = if bounded_batches {
+        "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
+        (kind=1 AND owner=ANY($1) AND field NOT LIKE 'd:%' AND field NOT LIKE 'b:%' AND field<>'h:quota')
+        OR (kind=2 AND owner=ANY($2)) OR (kind=0 AND owner='' AND field='clock')"
+    } else {
+        "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
         (kind=1 AND owner=ANY($1) AND field NOT LIKE 'd:%' AND field<>'h:quota')
-        OR (kind=2 AND owner=ANY($2)) OR (kind=0 AND owner='' AND field='clock')",
-            &[&scope.streams, &scope.objects],
-        )
-        .await?,
-    );
-    Ok(data)
+        OR (kind=2 AND owner=ANY($2)) OR (kind=0 AND owner='' AND field='clock')"
+    };
+    Ok(rows(
+        tx.query(query, &[&scope.streams, &scope.objects]).await?,
+    ))
 }
 
 pub(super) fn rows(data: Vec<Row>) -> Rows {
     data.into_iter()
         .map(|r| ((r.get(0), r.get(1), r.get(2)), r.get(3)))
         .collect()
+}
+
+pub(super) async fn renew(tx: &Transaction<'_>, work: &WorkId, now: u64) -> Result<Outcome<()>> {
+    let Some(row) = tx
+        .query_opt(
+            "SELECT body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=$1 AND field='0'",
+            &[&work.stream],
+        )
+        .await?
+    else {
+        return Ok(Err(Problem::Expired));
+    };
+    let header = renew_header(row.get(0), work, now)?;
+    let mut updates = Rows::new();
+    updates.insert(
+        (STREAM, work.stream.clone(), "time".into()),
+        serde_json::to_vec(&now)?,
+    );
+    let result = header.map(|body| {
+        updates.insert((STREAM, work.stream.clone(), "0".into()), body);
+    });
+    save(tx, &Rows::new(), updates, true).await?;
+    Ok(result)
 }
 
 pub(super) async fn save(tx: &Transaction<'_>, old: &Rows, new: Rows, scoped: bool) -> Result<()> {

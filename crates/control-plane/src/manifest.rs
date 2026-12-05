@@ -112,9 +112,23 @@ pub(crate) struct PlanTable<'a> {
 
 impl<'a> PlanTable<'a> {
     pub(crate) fn build(all: impl Iterator<Item = &'a Arc<Compute>>) -> anyhow::Result<Self> {
+        Self::append_to(&[], all)
+    }
+
+    pub(crate) fn append_to(
+        existing: &'a [Arc<Compute>],
+        all: impl Iterator<Item = &'a Arc<Compute>>,
+    ) -> anyhow::Result<Self> {
         let mut indices = HashMap::new();
         let mut definitions = HashMap::new();
         let mut plans = Vec::new();
+        // Rows outside a PostgreSQL projection still refer to the original indices.
+        for plan in existing {
+            let id = plans.len() as u64;
+            definitions.entry(serde_json::to_vec(plan)?).or_insert(id);
+            indices.insert(Arc::as_ptr(plan) as usize, id);
+            plans.push(plan.as_ref());
+        }
         for plan in all {
             let address = Arc::as_ptr(plan) as usize;
             if let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(address) {

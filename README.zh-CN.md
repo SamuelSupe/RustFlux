@@ -135,6 +135,31 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS rustflux_stream_operations_idx
 
 改投确认表示控制面已提交目标变更，Worker 收到新目标确认后才推进该通路的确认进度。操作保留原接入回执、投递 ID 和数据字节。选中项存在有效的投递租约时返回 `409`，可待该次尝试结束后用原参数重试。每个分片每条通路保留最近一次成功改投的回执。旧目标可能已经接收但确认丢失，此时两个不同的目标都可能看到同一投递，跨目标去重需要接收端共享去重状态。
 
+## 实时 DQL
+
+在 `PUT /v1/pipelines/{id}` 中可用 `compute.dql` 配置计算，与 `compute.sql` 二选一。数据源 `L::<流名>` 必须与当前 Pipeline 同名，带标点的标识符使用反引号。支持字段投影、独立的 `*`、别名、字面量比较、`AND`、`OR`、`NOT`、括号和逗号连接的条件。支持按字段 `BY` 分组，以及 `count(*)`、`count(field)`、`sum`、`avg`、`min`、`max`。省略在投影中的分组字段会补到输出。查询限 16 KiB 和 512 个非空白词法单元。
+
+接入端用已声明的 Arrow Schema 校验 DQL。数值字段使用数字字面量，文本字段使用带引号的字符串。整数和定点数比较采用精确十进制，组合精度最多 76 位。浮点比较使用双精度。超出精度或范围时返回 `400`。配置响应返回生效的 `compute.sql` 和修订号。原始 DQL 文本可保留在配置文件中。已接收的批次和窗口按接收时关联的配置执行。使用 `window_ms` 和 `event_time` 配置窗口，未设置 `window_ms` 时按批执行。历史时间表达式、`SHIFT`、`p99`、命名输入、SQL 阶段与增量聚合超出当前 DQL 子集，提交时返回 `400`。
+
+从仓库根目录执行以下示例，复用快速开始中的令牌和服务。该 Pipeline 使用一分钟事件时间窗口，对 5xx 请求按服务聚合。
+
+```sh
+curl --fail-with-body -X PUT http://127.0.0.1:8080/v1/pipelines/dql_logs \
+  -H "Authorization: Bearer $RUSTFLUX_ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' --data-binary @examples/logs-dql.json
+
+printf '{"service":"api","status":503,"latency_ms":20}\n{"service":"api","status":500,"latency_ms":40}\n{"service":"api","status":200,"latency_ms":70}\n' |
+  curl --fail-with-body http://127.0.0.1:8080/v1/streams/dql_logs/ingest \
+    -H "Authorization: Bearer $RUSTFLUX_TOKEN" -H 'Content-Type: application/x-ndjson' \
+    -H 'X-Event-Time-Ms: 65000' -H 'X-Idempotency-Key: dql-demo-001' --data-binary @-
+
+curl --fail-with-body http://127.0.0.1:8080/v1/streams/dql_logs/watermark \
+  -H "Authorization: Bearer $RUSTFLUX_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"event_time_ms":120000}'
+```
+
+原始通路保留三条记录。窗口关闭后，计算结果写到对象命名空间下的 `sink/aggregates/dql_logs/`，内容等同于 `{"errors":2,"avg_ms":30.0,"service":"api"}`。[示例配置](examples/logs-dql.json)
+
 ## SQL 阶段和增量状态
 
 `compute.stages` 按顺序注册只读 SQL 视图，每个阶段可以引用 `input`、已注册的输入和前面的阶段。最多配置 16 个阶段。普通窗口在关闭时执行整个 SQL 计划。
@@ -196,7 +221,7 @@ Worker 接管时用 PostgreSQL 中最新已确认的游标、WAL 引用和 S3 �
 
 生产部署分别运行 `control`、`ingest`、`raw` 和 `compute`。只有控制服务和本地整合模式 `all` 读取 `RUSTFLUX_POSTGRES_URL`。其他进程使用 `RUSTFLUX_CONTROL_URLS` 访问控制服务，多个地址以逗号分隔。每个控制副本都可以处理业务请求。定时器、Manifest 发布和垃圾回收通过专用 PG 会话锁选出一个执行者。
 
-使用 `kubectl apply -k deploy` 部署两个无盘控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。所有角色应将示例镜像 `rustflux:0.1.0-pg` 替换为已构建的 PG 版本镜像或其摘要，并在命名空间预置下列 Secret。
+使用 `kubectl apply -k deploy` 部署两个无盘控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。所有角色应将示例镜像 `rustflux:0.2.0-pg` 替换为已构建的 PG 版本镜像或其摘要，并在命名空间预置下列 Secret。
 
 | Secret | 键 |
 | --- | --- |
@@ -211,6 +236,8 @@ Worker 接管时用 PostgreSQL 中最新已确认的游标、WAL 引用和 S3 �
 每个窗口的所有输入持久化后，控制面按截止时间登记定时器。后台维护副本以 100 ms 周期检查到期定时器，提交唤醒后窗口进入可领取状态，计算槽位需求随之增加。同一次唤醒提交中，同一 Stream 的多个到期窗口合并计入 Warm Pool 需求。控制副本接管后从已提交的窗口数据重建定时索引。状态接口通过 `last_window_wake_ts` 返回最近一次窗口唤醒的 Unix 毫秒时间，窗口等待 Worker 时可显示 `waking`。
 
 Pipeline 可用 `idle_suspend_ms` 启用作业级休眠，例如 `90000`。双路追平、租约结束且没有就绪窗口后，作业进入 `idle`，在空闲等待和 `draining` 期间，每个启用的通路保留至少一个目标槽位。最终清单持久化并由控制面确认后，作业进入 `suspended`，两路目标槽位归零。落盘的新写入、墙钟窗口到期和 watermark 使窗口就绪都能唤醒作业。唤醒记录在状态的 `job.last_wake` 中。若在最终清单发布过程中唤醒，旧清单可以继续发布，新作业状态保持有效。共享 Worker 池在所有作业均无槽位需求时可缩到零。
+
+watermark 按 Stream 加锁。窗口输入已经全部暂存且只在等待 watermark 时，空闲计算 Worker 可直接返回。Worker 领取和确认使用流级锁，涉及 WAL 或 outbox 时追加对象锁。接入读取各分片的队首，原始通路领取时只展开选定分片的租约，确认时读取该租约及下一批。检查点轮询先判断是否到期，到期时保留全部待计算输入。Worker 在等待控制面确认进度期间继续续租，续租只读流头部并更新租约期限。Stream 中继在推进源游标的同一个事务内，为目标流的对应回执开始计时。
 
 休眠清单随双路游标保存 Pipeline 配置、未过期回执、隔离引用、窗口状态和 watermark。需要从 S3 恢复时，使用最终清单及其引用对象所在的专用前缀，启动使用新 PostgreSQL 数据库的控制面和接入端，并设置 `RUSTFLUX_RESTORE_MODE=1`。恢复模式暂停扫描孤儿对象。向恢复接口提交清单的 `epoch` 和 `sha256`（32 个字节组成的 JSON 数组）。可从 S3 文件名读取 epoch，并对清单原始字节计算 SHA-256。清单以每段最多 128 KiB 写入 PostgreSQL，完成校验后原子导入作业。中断后用原参数重试，可从已提交的位置继续。导入完成后重启至正常模式。若有 Stream 路由，先导入目标作业。恢复点以清单记录的游标为准。复用原前缀时，先停止原部署，并使用其最新休眠清单。若要长期保留恢复点或回到较早的恢复点，将清单及全部引用对象一并复制到独立前缀。
 

@@ -72,14 +72,24 @@ pub(super) async fn page(tx: &Transaction<'_>, now: u64) -> Result<(Vec<String>,
     if !repairing {
         let limit = GC_BATCH_LIMIT as i64;
         // Advance over pinned entries as well, so a pinned prefix cannot starve later objects.
+        // Check a page together so the GIN scan visits its pending list only once.
         let start = cursor.as_deref().unwrap_or("");
         let rows = tx.query(
             "WITH ahead AS MATERIALIZED (
                 SELECT owner FROM rustflux_catalog_v1 WHERE garbage AND owner>$1 ORDER BY owner LIMIT $2
             ), wrap AS (SELECT owner FROM rustflux_catalog_v1 WHERE garbage AND owner<=$1
-                ORDER BY owner LIMIT ($2-(SELECT count(*) FROM ahead)))
-            SELECT owner,NOT EXISTS (SELECT FROM rustflux_catalog_v1 WHERE gc_pins IS NOT NULL AND gc_pins @> ARRAY[encode(sha256(convert_to(page.owner,'UTF8')),'hex')])
-            FROM (SELECT owner,0 part FROM ahead UNION ALL SELECT owner,1 FROM wrap) page ORDER BY part,owner",
+                ORDER BY owner LIMIT ($2-(SELECT count(*) FROM ahead))
+            ), page AS MATERIALIZED (
+                SELECT owner,part,encode(sha256(convert_to(owner,'UTF8')),'hex') AS fingerprint
+                FROM (SELECT owner,0 part FROM ahead UNION ALL SELECT owner,1 FROM wrap) keys
+            ), pinned AS (
+                SELECT DISTINCT p.pin FROM rustflux_catalog_v1 c
+                CROSS JOIN LATERAL unnest(c.gc_pins) p(pin)
+                JOIN page ON page.fingerprint=p.pin
+                WHERE c.gc_pins IS NOT NULL AND c.gc_pins && ARRAY(SELECT fingerprint FROM page)
+            )
+            SELECT page.owner,pinned.pin IS NULL FROM page
+            LEFT JOIN pinned ON pinned.pin=page.fingerprint ORDER BY page.part,page.owner",
             &[&start, &limit],
         ).await?;
         for r in rows {

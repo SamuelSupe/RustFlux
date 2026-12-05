@@ -616,6 +616,27 @@ async fn watermark_stall_enforces_stream_window_budgets_after_wal_drains() -> Re
     assert_eq!(stalled.window_usage.input_bytes, 22);
     assert_eq!(stalled.window_usage.waiting_for_watermark, 2);
     assert!(stalled.window_usage.oldest_watermark_wait_ms > 0);
+    let gate = engine
+        .s3
+        .pg
+        .hold_lock("SELECT pg_advisory_xact_lock(76439912021001)")?;
+    let control = control_plane::Client::new(
+        engine.http.clone(),
+        vec![engine.control_urls.clone()],
+        INTERNAL.into(),
+    );
+    let claim = control.write(ControlCommand::Claim {
+        lane: control_plane::Lane::Compute,
+        token: "watermark-wait-probe".into(),
+        now: 0,
+        renewable: true,
+        batch: true,
+    });
+    let reply = tokio::time::timeout(Duration::from_secs(1), claim)
+        .await
+        .context("waiting for a watermark must leave an idle compute claim lock-free")??;
+    assert!(matches!(reply, Reply::Work(work) if work.is_none()));
+    drop(gate);
     let too_many = event(3);
     let too_large = engine.event(
         "quota",
@@ -696,5 +717,252 @@ async fn assert_outputs(store: &Operator, name: &str, count: usize) -> Result<()
         values.sort_unstable();
         assert_eq!(values, (1..=count as u64).collect::<Vec<_>>());
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PostgreSQL and an S3-compatible test bucket"]
+async fn dql_matches_sql_and_preserves_window_revisions_after_restart() -> Result<()> {
+    let engine = Engine::new()?;
+    let store = engine.s3.operator()?;
+    let control = engine.start("control", 0, false)?;
+    let ingest = engine.start("ingest", 1, false)?;
+    let raw = engine.start("raw", 2, false)?;
+    let compute = engine.start("compute", 3, false)?;
+
+    let schema = Schema::new(vec![
+        Field::new("service", DataType::Utf8, false),
+        Field::new("status", DataType::Int64, false),
+        Field::new("latency_ms", DataType::Int64, true),
+    ]);
+    let pipeline = json!({
+        "shards": 1, "parallelism": 1, "raw": {"type":"object","prefix":"raw"},
+        "compute": {"schema": schema, "sink":{"type":"object","prefix":"stats"}}
+    });
+    let rows = concat!(
+        "{\"service\":\"api\",\"status\":500,\"latency_ms\":20}\n",
+        "{\"service\":\"api\",\"status\":503,\"latency_ms\":40}\n",
+        "{\"service\":\"api\",\"status\":503,\"latency_ms\":null}\n",
+        "{\"service\":\"api\",\"status\":200,\"latency_ms\":100}\n",
+        "{\"service\":\"worker\",\"status\":503,\"latency_ms\":90}\n",
+        "{\"service\":\"edge''\\\\😀\",\"status\":200,\"latency_ms\":25}",
+    );
+    let projection = "count(*) AS events, count(latency_ms) AS measured, avg(latency_ms) AS avg_ms";
+    let query = |name: &str, threshold: u16| {
+        format!(
+            r#"L::{name}:({projection}) {{(status >= {threshold} AND NOT service = "ignore") OR service = "edge''\\\uD83D\uDE00"}} BY service"#
+        )
+    };
+    let mut dql = pipeline.clone();
+    dql["compute"]["dql"] = json!(query("dql", 500));
+    engine.configure("dql", &dql).await?;
+    let mut sql = pipeline.clone();
+    sql["compute"]["sql"] = json!(format!(
+        "SELECT {projection}, service FROM input WHERE (status >= 500 AND service <> 'ignore') OR service = 'edge''''\\😀' GROUP BY service"
+    ));
+    engine.configure("sql", &sql).await?;
+
+    let output = async |prefix: &str| -> Result<Vec<Value>> {
+        let mut result = Vec::new();
+        for key in objects(&store, prefix).await? {
+            for row in store
+                .read(&key)
+                .await?
+                .to_vec()
+                .split(|byte| *byte == b'\n')
+            {
+                if !row.is_empty() {
+                    result.push(serde_json::from_slice::<Value>(row)?);
+                }
+            }
+        }
+        result.sort_by_cached_key(Value::to_string);
+        Ok(result)
+    };
+    let drained = async |name: &str, high: u64, windows: usize| {
+        eventually("both lane cursors and open windows match", || async {
+            let status = engine.state(name).await?;
+            Ok((status.high_watermark == high
+                && status.raw_cursor == high
+                && status.compute_cursor == high
+                && status.wal_backlog_bytes == 0
+                && status.open_windows == windows)
+                .then_some(status))
+        })
+        .await
+    };
+    let h2 = Client::builder()
+        .http2_prior_knowledge()
+        .timeout(Duration::from_secs(5))
+        .build()?;
+    for name in ["dql", "sql"] {
+        deliver(
+            &h2,
+            &engine.ingress,
+            name,
+            "first",
+            NDJSON,
+            "identity",
+            rows.as_bytes().to_vec(),
+        )
+        .await?;
+        drained(name, 6, 0).await?;
+    }
+    let baseline = output("sink/stats/sql/").await?;
+    assert_eq!(baseline.len(), 3);
+    assert!(baseline.contains(&json!({"service":"api","events":3,"measured":2,"avg_ms":30.0})));
+    assert!(
+        baseline.contains(&json!({"service":"edge''\\😀","events":1,"measured":1,"avg_ms":25.0}))
+    );
+    assert_eq!(output("sink/stats/dql/").await?, baseline);
+
+    let mut precise = pipeline.clone();
+    precise["compute"]["dql"] = json!("L::precise:(latency_ms) {latency_ms = 9007199254740993.0}");
+    engine.configure("precise", &precise).await?;
+    deliver(
+        &h2,
+        &engine.ingress,
+        "precise",
+        "boundary",
+        NDJSON,
+        "identity",
+        concat!(
+            "{\"service\":\"api\",\"status\":500,\"latency_ms\":9007199254740992}\n",
+            "{\"service\":\"api\",\"status\":500,\"latency_ms\":9007199254740993}"
+        )
+        .as_bytes()
+        .to_vec(),
+    )
+    .await?;
+    drained("precise", 2, 0).await?;
+    assert_eq!(
+        output("sink/stats/precise/").await?,
+        vec![json!({"latency_ms":9007199254740993_i64})]
+    );
+
+    let mut window = pipeline;
+    window["compute"]["window_ms"] = json!(1000);
+    window["compute"]["event_time"] = json!(true);
+    window["compute"]["dql"] = json!(query("window", 500));
+    let put = |config: Value| {
+        engine
+            .http
+            .put(format!("{}/v1/pipelines/window", engine.ingress))
+            .bearer_auth(ADMIN)
+            .json(&config)
+    };
+    let first_revision = put(window.clone())
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<control_plane::PipelineView>()
+        .await?;
+    assert!(
+        first_revision
+            .pipeline
+            .compute
+            .unwrap()
+            .sql
+            .starts_with("SELECT count(*)")
+    );
+    let send = |key, event_time| engine.event("window", key, event_time, rows.into());
+    let first = send("before", 1500)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Receipt>()
+        .await?;
+    drained("window", 6, 1).await?;
+    assert!(output("sink/stats/window/").await?.is_empty());
+
+    let mut invalid = window.clone();
+    invalid["compute"]["sql"] = json!("SELECT * FROM input");
+    assert_eq!(put(invalid).send().await?.status(), StatusCode::BAD_REQUEST);
+    for bad in [
+        "L::elsewhere:(count(*))",
+        "L::window:(p99(latency_ms))",
+        "L::window:(avg(latency_ms)) [1h]",
+        "L::window:(unknown_field)",
+        "L::window:(count(*)) SHIFT 1h",
+        "L::window:(count(*)) {service = 123}",
+        r#"L::window:(count(*)) {status = "503"}"#,
+    ] {
+        let mut invalid = window.clone();
+        invalid["compute"]["dql"] = json!(bad);
+        assert_eq!(
+            put(invalid).send().await?.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        engine.state("window").await?.revision,
+        first_revision.revision
+    );
+
+    window["compute"]["dql"] = json!(query("window", 503));
+    let revision = put(window)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<control_plane::PipelineView>()
+        .await?;
+    assert!(revision.revision > first_revision.revision);
+    let second = send("after", 2500)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Receipt>()
+        .await?;
+    drained("window", 12, 2).await?;
+    drop((compute, raw, ingest, control));
+    let _control = engine.start("control", 0, false)?;
+    let _ingest = engine.start("ingest", 1, false)?;
+    let _raw = engine.start("raw", 2, false)?;
+    let _compute = engine.start("compute", 3, false)?;
+    assert_eq!(drained("window", 12, 2).await?.revision, revision.revision);
+    for (key, at, expected) in [("before", 1500, first), ("after", 2500, second)] {
+        let replay = send(key, at)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Receipt>()
+            .await?;
+        assert_eq!(replay, expected);
+    }
+    engine
+        .watermark("window", 2000)
+        .send()
+        .await?
+        .error_for_status()?;
+    drained("window", 12, 1).await?;
+    assert_eq!(output("sink/stats/window/").await?, baseline);
+    engine
+        .watermark("window", 3000)
+        .send()
+        .await?
+        .error_for_status()?;
+    drained("window", 12, 0).await?;
+    assert_eq!(
+        send("late", 2500).send().await?.status(),
+        StatusCode::CONFLICT
+    );
+    let mut expected = baseline.clone();
+    expected.extend(baseline.iter().map(|row| {
+        if row["service"] == "api" {
+            json!({"service":"api","events":2,"measured":1,"avg_ms":40.0})
+        } else {
+            row.clone()
+        }
+    }));
+    expected.sort_by_cached_key(Value::to_string);
+    assert_eq!(output("sink/stats/window/").await?, expected);
+    let mut expected: Vec<Value> = rows
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<_>>()?;
+    expected.extend(expected.clone());
+    expected.sort_by_cached_key(Value::to_string);
+    assert_eq!(output("sink/raw/window/").await?, expected);
     Ok(())
 }

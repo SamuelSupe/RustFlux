@@ -11,6 +11,35 @@ pub(crate) const RESTORE_CHUNK: i16 = 3;
 pub(crate) type Key = (i16, String, String);
 pub(crate) type Rows = BTreeMap<Key, Vec<u8>>;
 
+// A completion can retire every batch in a lease. Retain the next one for the
+// lane's cursor and scheduling hints.
+pub(crate) const BATCH_HEAD: i64 = (super::batches::MAX_BATCHES + 1) as i64;
+
+pub(crate) enum StoredPlans {
+    Inline,
+    Table(Plans),
+}
+
+pub(crate) fn batch_shards(rows: &Rows) -> Result<Vec<(&str, i32)>> {
+    #[derive(Deserialize)]
+    struct Header {
+        shards: BTreeMap<u16, serde::de::IgnoredAny>,
+    }
+    let mut shards = Vec::new();
+    for ((kind, name, field), bytes) in rows {
+        if *kind == STREAM && field == "0" {
+            let header: Header = crate::snapshot_codec::read(bytes.as_slice())?;
+            shards.extend(
+                header
+                    .shards
+                    .into_keys()
+                    .map(|id| (name.as_str(), i32::from(id))),
+            );
+        }
+    }
+    Ok(shards)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct ObjectState {
     upload: Option<u64>,
@@ -32,6 +61,22 @@ fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 }
 
 impl Catalog {
+    pub(crate) fn pg_claim_timer_streams(&self, lane: Lane, now: u64) -> BTreeSet<String> {
+        if lane == Lane::Raw {
+            return BTreeSet::new();
+        }
+        self.window_timers
+            .iter()
+            .take_while(|timer| timer.0 <= now)
+            .map(|(_, name, ..)| name.clone())
+            .collect()
+    }
+
+    pub(crate) fn pg_retain_streams(&mut self, old: &mut Rows, names: &BTreeSet<String>) {
+        self.streams.retain(|name, _| names.contains(name));
+        old.retain(|(kind, name, _), _| *kind != STREAM || names.contains(name));
+    }
+
     pub(crate) fn route_target(&self, name: &str) -> Option<&str> {
         self.streams
             .get(name)?
@@ -48,6 +93,14 @@ impl Catalog {
             .iter()
             .filter(|(_, s)| s.checkpoint_due(now) && s.needs_final_checkpoint())
             .map(|(name, _)| name.as_str())
+            .collect()
+    }
+
+    pub(crate) fn pg_due_checkpoints(&self, now: u64) -> BTreeSet<String> {
+        self.streams
+            .iter()
+            .filter(|(_, s)| s.checkpoint_due(now))
+            .map(|(name, _)| name.clone())
             .collect()
     }
 
@@ -94,31 +147,36 @@ impl Catalog {
         Ok(())
     }
 
-    // Delivery follows the sink frozen into the leased batch, even after reconfiguration.
-    // Completing a raw relay also starts the destination receipt's expiry timer.
     pub(crate) fn pg_completion_dependencies(
         &self,
         work: &WorkId,
-    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        now: u64,
+        release_relay: bool,
+    ) -> (BTreeSet<String>, Option<(String, String)>) {
         let shard = self
             .streams
             .get(&work.stream)
             .and_then(|s| s.shards.get(&work.shard));
         let lease = shard
             .and_then(|s| s.progress(work.lane).lease.as_ref())
-            .filter(|l| l.id == work.lease_id);
+            .filter(|l| l.id == work.lease_id && l.until > now);
         let mut objects = BTreeSet::new();
-        let mut destinations = BTreeSet::new();
+        let mut relay = None;
         if let (Some(shard), Some(lease)) = (shard, lease)
             && let Target::Batch(start) = lease.target
         {
             for seq in std::iter::once(&start).chain(&lease.following) {
                 if let Some(batch) = shard.batches.get(seq) {
-                    if work.lane == Lane::Raw
+                    // Use the route frozen into this batch, even after pipeline reconfiguration.
+                    if release_relay
+                        && work.lane == Lane::Raw
                         && let Some((destination, _)) =
                             batch.raw.as_ref().and_then(Sink::stream_input)
                     {
-                        destinations.insert(destination.to_owned());
+                        relay = Some((
+                            destination.to_owned(),
+                            relay_key(&batch.data.receipt.batch_id),
+                        ));
                     }
                     if (work.lane == Lane::Raw && batch.compute.is_none())
                         || (work.lane == Lane::Compute && batch.raw.is_none())
@@ -128,7 +186,7 @@ impl Catalog {
                 }
             }
         }
-        (objects, destinations)
+        (objects, relay)
     }
 
     pub(crate) fn pg_new_garbage(&self, old: &Rows) -> Vec<String> {
@@ -217,7 +275,26 @@ impl Catalog {
         Ok(c)
     }
 
-    pub(crate) fn pg_pack(self, full: bool) -> Result<Rows> {
+    pub(crate) fn pg_stored_plans(&self, rows: &Rows) -> Result<BTreeMap<String, StoredPlans>> {
+        let mut formats = BTreeMap::new();
+        for (name, stream) in &self.streams {
+            if let Some(body) = rows.get(&(STREAM, name.clone(), "plans".into())) {
+                formats.insert(name.clone(), StoredPlans::Table(decode(body)?));
+            } else if stream.shards.values().any(|shard| {
+                !shard.compute.backlog.sequences.is_empty() || !shard.windows.is_empty()
+            }) {
+                // Legacy rows outside the projection must keep the same inline format.
+                formats.insert(name.clone(), StoredPlans::Inline);
+            }
+        }
+        Ok(formats)
+    }
+
+    pub(crate) fn pg_pack(
+        self,
+        full: bool,
+        stored_plans: &BTreeMap<String, StoredPlans>,
+    ) -> Result<Rows> {
         let mut rows = Rows::new();
         let pending = self
             .pending_manifest_streams()
@@ -259,7 +336,9 @@ impl Catalog {
                     stream.shards.values().any(|s| {
                         !s.compute.backlog.sequences.is_empty()
                             || s.compute.lease.is_some()
-                            || !s.windows.is_empty()
+                            // A staged event-time window stays idle until a watermark commits.
+                            || s.windows.values().any(|w| w.pending == 0
+                                && (!w.compute.event_time || w.timer_fired))
                     }),
                 ),
                 (
@@ -274,12 +353,14 @@ impl Catalog {
                             .values()
                             .any(|s| s.next_wall_window().is_some()),
                 ),
-                ("h:checkpoint", stream.checkpoint_due(u64::MAX)),
                 ("h:manifest", pending.contains(&name)),
             ] {
                 if present {
                     put(&mut rows, STREAM, &name, key, &true)?;
                 }
+            }
+            if let Some(at) = stream.checkpoint_ready_at() {
+                put(&mut rows, STREAM, &name, "h:checkpoint", &at)?;
             }
             if stream.receipt_count() >= MAX_STREAM_DEDUP_ENTRIES {
                 put(
@@ -302,18 +383,28 @@ impl Catalog {
             for (key, item) in std::mem::take(&mut stream.isolated) {
                 put(&mut rows, STREAM, &name, &format!("i:{key}"), &item)?;
             }
-            let table =
-                crate::manifest::PlanTable::build(stream.shards.values().flat_map(|shard| {
+            let retained = stored_plans.get(&name);
+            let indices = if matches!(retained, Some(StoredPlans::Inline)) {
+                None
+            } else {
+                let prefix = match retained {
+                    Some(StoredPlans::Table(plans)) => plans.as_ref(),
+                    _ => &[],
+                };
+                let all = stream.shards.values().flat_map(|shard| {
                     shard
                         .batches
                         .values()
                         .filter_map(|batch| batch.compute.as_ref())
                         .chain(shard.windows.values().map(|window| &window.compute))
-                }))?;
-            if !table.plans.is_empty() {
-                put(&mut rows, STREAM, &name, "plans", &table.plans)?;
-            }
-            crate::snapshot_codec::encode_with_table(table.indices, || -> Result<()> {
+                });
+                let table = crate::manifest::PlanTable::append_to(prefix, all)?;
+                if !table.plans.is_empty() {
+                    put(&mut rows, STREAM, &name, "plans", &table.plans)?;
+                }
+                Some(table.indices)
+            };
+            let mut encode_batches = || -> Result<()> {
                 for (id, shard) in &mut stream.shards {
                     for (seq, batch) in std::mem::take(&mut shard.batches) {
                         put(&mut rows, STREAM, &name, &format!("b:{id}:{seq}"), &batch)?;
@@ -323,7 +414,12 @@ impl Catalog {
                     }
                 }
                 Ok(())
-            })?;
+            };
+            if let Some(indices) = indices {
+                crate::snapshot_codec::encode_with_table(indices, encode_batches)?;
+            } else {
+                encode_batches()?;
+            }
             let mut header = Vec::new();
             crate::snapshot_codec::write(&mut header, &stream)?;
             rows.insert((STREAM, name.clone(), "0".into()), header);
@@ -352,6 +448,16 @@ impl Catalog {
         }
         Ok(rows)
     }
+}
+
+pub(crate) fn renew_header(bytes: &[u8], work: &WorkId, now: u64) -> Result<Outcome<Vec<u8>>> {
+    let mut stream: Stream = crate::snapshot_codec::read(bytes)?;
+    if let Err(problem) = stream.renew(work, now) {
+        return Ok(Err(problem));
+    }
+    let mut header = Vec::new();
+    crate::snapshot_codec::write(&mut header, &stream)?;
+    Ok(Ok(header))
 }
 
 pub(crate) fn expire_object(bytes: &[u8], now: u64, trim: bool) -> Result<Option<Vec<u8>>> {

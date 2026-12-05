@@ -287,6 +287,22 @@ async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Resul
     );
     assert_eq!(status(&http, &ingress, "join").await?.high_watermark, 0);
     assert!(!objects(&op, "wal/").await?.is_empty());
+    http.put(format!("{ingress}/v1/pipelines/labels-source"))
+        .bearer_auth(ADMIN)
+        .json(&serde_json::json!({
+            "shards":2,"parallelism":2,
+            "raw":{"type":"object","prefix":"labels-migrated"}
+        }))
+        .send()
+        .await?
+        .error_for_status()?;
+    let frozen_route = http
+        .put(format!("{ingress}/v1/pipelines/join"))
+        .bearer_auth(ADMIN)
+        .json(&incompatible)
+        .send()
+        .await?;
+    assert_eq!(frozen_route.status(), StatusCode::CONFLICT);
     let _raw = Process(
         Process::command("raw", addrs[4], &s3, &control_urls)
             .env("RUSTFLUX_INGEST_URL", &ingress)
@@ -306,6 +322,14 @@ async fn stateful_windows_resume_s3_checkpoints_and_join_named_inputs() -> Resul
     )
     .await?;
 
+    s3.pg.execute(
+        "DO $$ BEGIN
+           IF (SELECT count(*) FROM rustflux_catalog_v1 WHERE kind=1 AND owner='join'
+               AND field LIKE 'd:%' AND dedup_until < 18446744073709551615) <> 2 THEN
+             RAISE EXCEPTION 'expected both relay receipts to have finite retention after acknowledgement';
+           END IF;
+         END $$",
+    )?;
     assert!(
         Command::new("kill")
             .arg("-TERM")

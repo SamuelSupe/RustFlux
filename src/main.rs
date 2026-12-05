@@ -1,6 +1,7 @@
 mod api;
 mod checkpoint;
 mod compute;
+mod dql;
 mod gc;
 mod ingest;
 mod manifest;

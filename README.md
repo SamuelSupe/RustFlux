@@ -28,7 +28,7 @@ flowchart LR
 | --- | --- |
 | Durable batch intake | NDJSON, Arrow IPC streams, and [Protobuf](proto/ingest.proto), with identity, Zstd, or LZ4 Frame encoding. Each receipt covers an inclusive sequence range. |
 | Independent delivery | Raw and compute lanes advance their own cursors. Both can write to S3, HTTP, or the built-in persistent Inbox. Raw delivery can also relay to another stream. |
-| Streaming SQL | Per-batch SQL, processing-time and explicit-watermark tumbling windows, incremental aggregation, named inputs, and bounded joins across shards. |
+| Streaming compute | Per-batch SQL and [real-time DQL](docs/reference.md#real-time-dql), processing-time and explicit-watermark tumbling windows, incremental aggregation, named inputs, and bounded joins across shards. |
 | Recovery and scaling | Renewable leases, retry or quarantine for SQL failures, rerouting of supported pending deliveries, and worker scale-to-zero with KEDA. |
 
 A `202 Accepted` requires the WAL write and PostgreSQL commit. Retry uncertain requests with the original `X-Idempotency-Key`. Within the one-hour receipt window, the same request returns the original receipt and changed data returns `409 Conflict`. External HTTP receivers need persistent deduplication for single-visible delivery.

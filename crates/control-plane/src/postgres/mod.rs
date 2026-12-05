@@ -1,3 +1,4 @@
+mod batches;
 mod collect;
 mod pool;
 mod projection;
@@ -7,7 +8,8 @@ mod transaction;
 
 use super::*;
 use crate::state::Catalog;
-use anyhow::ensure;
+use anyhow::{Context, ensure};
+use batches::BatchRead;
 use pool::Pool;
 use std::sync::atomic::AtomicBool;
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -41,6 +43,16 @@ impl Control {
             .get(0);
         if !indexed {
             tx.batch_execute(include_str!("maintenance.sql")).await?;
+        }
+        let indexed: bool = tx
+            .query_one(
+                "SELECT to_regclass('rustflux_batch_compute_idx') IS NOT NULL",
+                &[],
+            )
+            .await?
+            .get(0);
+        if !indexed {
+            tx.batch_execute(include_str!("batches.sql")).await?;
         }
         while references::refresh(&tx, None).await? {}
         tx.commit().await?;
@@ -84,31 +96,108 @@ impl Control {
         Ok(page)
     }
 
-    async fn write(&self, mut command: Command) -> Result<Reply> {
+    async fn write(&self, command: Command) -> Result<Reply> {
         if matches!(command, Command::Collect { .. }) {
             return Ok(Reply::Garbage(self.collect_page().await?.0));
         }
-        let scope = Scope::for_write(&command);
+        let worker = matches!(
+            command,
+            Command::Claim { .. } | Command::Complete { .. } | Command::CompletePrefix { .. }
+        );
+        if worker && let Some(reply) = self.write_attempt(command.clone(), false).await? {
+            return Ok(reply);
+        }
+        self.write_attempt(command, worker)
+            .await?
+            .context("exclusive control transaction requested a retry")
+    }
+
+    async fn write_attempt(&self, mut command: Command, exclusive: bool) -> Result<Option<Reply>> {
         let mut client = self.pool.get().await?;
         let tx = client.transaction().await?;
         self.durability(&tx).await?;
         let projection = projection::Projection::for_command(&command);
-        if let Some((field, reply)) = projection.as_ref().and_then(|p| p.idle_check()) {
-            let possible: bool = tx.query_one("SELECT EXISTS(SELECT 1 FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field=$1)", &[&field]).await?.get(0);
+        let claim = !exclusive && matches!(command, Command::Claim { .. });
+        let mut scope = (!exclusive).then(|| Scope::for_write(&command)).flatten();
+        let mut locked_owners = None;
+        let idle = projection.as_ref().and_then(|p| p.idle_check());
+        if claim {
+            let (field, reply) = idle.as_ref().expect("claim hint");
+            let mut owners = projection::Projection::owners(&tx, field).await?;
+            if owners.is_empty() {
+                tx.commit().await?;
+                client.release();
+                return Ok(Some(reply.clone()));
+            }
+            owners.sort_unstable();
+            scope = Some(Scope::streams(owners.clone()));
+            locked_owners = Some((field, owners));
+        } else if let Some((field, reply)) = idle {
+            let possible: bool = if matches!(projection, Some(projection::Projection::Barrier)) {
+                projection::Projection::checkpoint_ready(&tx, database_time(&tx).await?).await?
+            } else {
+                tx.query_one("SELECT EXISTS(SELECT 1 FROM rustflux_catalog_v1 WHERE kind=1 AND field LIKE 'h:%' AND field=$1)", &[&field]).await?.get(0)
+            };
             if !possible {
                 tx.commit().await?;
                 client.release();
-                return Ok(reply);
+                return Ok(Some(reply));
             }
         }
         transaction::lock(&tx, scope.as_ref()).await?;
-        let now = database_time(&tx).await?;
-        let projected = projection.is_some();
-        let (mut old, mut catalog) = if let Some(projection) = projection {
-            projection.load(&tx, now).await?
+        let owners = if let Some((field, locked)) = locked_owners {
+            let owners = projection::Projection::owners(&tx, field).await?;
+            // A new owner can have a lease for this token. Validate the full candidate
+            // set under lock before granting or replaying, or retry under the global gate.
+            if owners
+                .iter()
+                .any(|name| locked.binary_search(name).is_err())
+            {
+                tx.rollback().await?;
+                client.release();
+                return Ok(None);
+            }
+            Some(owners)
         } else {
-            let mut old = transaction::write_rows(&tx, scope.as_ref()).await?;
+            None
+        };
+        let now = database_time(&tx).await?;
+        if let Command::Renew { work, .. } = &command {
+            let result = transaction::renew(&tx, work, now).await?;
+            tx.commit().await?;
+            client.release();
+            return Ok(Some(Reply::Unit(result)));
+        }
+        let projected = projection.is_some();
+        let batch_read = projection
+            .as_ref()
+            .and_then(projection::Projection::batch_read)
+            .or_else(|| {
+                matches!(
+                    &command,
+                    Command::Commit { .. } | Command::AdvanceWatermark { .. }
+                )
+                .then_some(BatchRead::Heads)
+            });
+        let projection::Projected {
+            mut old,
+            mut catalog,
+            relay,
+        } = if let Some(projection) = projection {
+            let Some(projected) = projection.load(&tx, now, owners, scope.is_some()).await? else {
+                tx.rollback().await?;
+                client.release();
+                return Ok(None);
+            };
+            projected
+        } else {
+            let mut old =
+                transaction::write_rows(&tx, scope.as_ref(), batch_read.is_some()).await?;
+            if let Some(read) = batch_read {
+                read.load(&tx, &mut old).await?;
+            }
             let counts = if let Command::Commit { parts, .. } = &command {
+                batches::load_relays(&tx, &mut old, parts).await?;
                 receipts::for_commit(&tx, &mut old, parts).await?
             } else {
                 vec![]
@@ -117,7 +206,11 @@ impl Control {
             for (name, count) in counts {
                 catalog.pg_receipt_count(&name, count)?;
             }
-            (old, catalog)
+            projection::Projected {
+                old,
+                catalog,
+                relay: None,
+            }
         };
         let chunks = match &command {
             Command::FinishRestore { source }
@@ -153,26 +246,59 @@ impl Control {
         if let Some(reply) = empty {
             tx.commit().await?;
             client.release();
-            return Ok(reply);
+            return Ok(Some(reply));
         }
         let epoch: i64 = tx
             .query_one("SELECT nextval('rustflux_epoch')", &[])
             .await?
             .get(0);
-        let reply = catalog.apply(command, u64::try_from(epoch)?);
-        if scope.is_some() {
-            transaction::merge_wakes(&tx, &mut catalog).await?;
-        } else if projected {
-            let garbage = catalog.pg_new_garbage(&old);
-            projection::include_objects(&tx, &garbage, &mut old, &mut catalog).await?;
+        let mut modified = match &command {
+            Command::Claim { lane, .. } => Some(catalog.pg_claim_timer_streams(*lane, now)),
+            Command::Configure { stream, .. } => Some([stream.clone()].into()),
+            _ => None,
+        };
+        let stored_plans = if batch_read.is_some() {
+            catalog.pg_stored_plans(&old)?
         } else {
+            Default::default()
+        };
+        if projected && scope.is_some() {
+            // Only new wakes can be merged into the shared pool after applying a scoped command.
+            catalog.pg_take_warm();
+        }
+        let reply = catalog.apply(command, u64::try_from(epoch)?);
+        if let Some(modified) = &mut modified {
+            if let Reply::Work(work) = &reply
+                && let Some(work) = work.as_ref()
+            {
+                modified.insert(work.stream.clone());
+            }
+            catalog.pg_retain_streams(&mut old, modified);
+        }
+        if let Some((destination, key)) = relay
+            && matches!(reply, Reply::Unit(Ok(())))
+        {
+            receipts::release_relay(&tx, &destination, &key, now).await?;
+        }
+        if projected {
+            let garbage = catalog.pg_new_garbage(&old);
+            if scope.is_some() && !transaction::try_lock_objects(&tx, &garbage).await? {
+                tx.rollback().await?;
+                client.release();
+                return Ok(None);
+            }
+            projection::include_objects(&tx, &garbage, &mut old, &mut catalog).await?;
+        } else if scope.is_none() {
             catalog.enforce_receipt_cap();
         }
-        let rows = catalog.pg_pack(scope.is_none())?;
+        if scope.is_some() {
+            transaction::merge_wakes(&tx, &mut catalog).await?;
+        }
+        let rows = catalog.pg_pack(scope.is_none(), &stored_plans)?;
         transaction::save(&tx, &old, rows, scope.is_some()).await?;
         tx.commit().await?;
         client.release();
-        Ok(reply)
+        Ok(Some(reply))
     }
 
     async fn read<T>(
@@ -237,7 +363,7 @@ impl Control {
                 .await
             }
             Request::Isolation { stream, failure_id } => {
-                self.read(ReadScope::Stream(&stream), |c, _| {
+                self.read(ReadScope::Isolation(&stream, failure_id), |c, _| {
                     ResponseBody::Isolation(Box::new(c.isolation(&stream, failure_id).cloned()))
                 })
                 .await

@@ -1,6 +1,6 @@
 use super::*;
 
-const MAX_BATCHES: usize = 16;
+pub(super) const MAX_BATCHES: usize = 16;
 const MAX_BYTES: u64 = 1024 * 1024;
 
 impl Shard {

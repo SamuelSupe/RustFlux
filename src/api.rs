@@ -10,18 +10,21 @@ use axum::{
     routing::{get, post, put},
 };
 use control_plane::{
-    Client, Command, ComputeRecovery, DeliveryReroute, Lane, Pipeline, Problem,
-    RESTORE_CHUNK_BYTES, Reply, Request as ControlRequest, ResponseBody, RestoreSource, Sink,
+    Client, Command, ComputeRecovery, DeliveryReroute, Lane, Problem, RESTORE_CHUNK_BYTES, Reply,
+    Request as ControlRequest, ResponseBody, RestoreSource, Sink,
 };
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::{TryStreamExt, stream};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::ingest::Ingest;
+
+mod pipeline;
 
 #[derive(Clone)]
 pub struct Api {
@@ -228,20 +231,22 @@ pub fn optional_header(headers: &HeaderMap, name: &'static str) -> ApiResult<Opt
 async fn configure(
     State(api): State<Api>,
     Path(stream): Path<String>,
-    Json(pipeline): Json<Pipeline>,
-) -> ApiResult<impl IntoResponse> {
-    check_stream(&stream)?;
+    Json(body): Json<Box<RawValue>>,
+) -> Result<impl IntoResponse, Response> {
+    check_stream(&stream).map_err(IntoResponse::into_response)?;
+    let (mut pipeline, dql) = pipeline::parse(&body)?;
     for sink in pipeline
         .raw
         .iter()
         .chain(pipeline.compute.iter().map(|compute| &compute.sink))
     {
-        validate_sink(sink, &api.blocked_authorities)?;
+        validate_sink(sink, &api.blocked_authorities).map_err(IntoResponse::into_response)?;
     }
-    if let Some(compute) = &pipeline.compute {
-        crate::compute::validate(api.runtime, compute)
+    if let Some(compute) = &mut pipeline.compute {
+        let dql = dql.as_deref().map(|query| (stream.as_str(), query));
+        crate::compute::validate(api.runtime, compute, dql)
             .await
-            .map_err(|err| ApiError::invalid(format!("{err:#}")))?;
+            .map_err(|err| ApiError::invalid(format!("{err:#}")).into_response())?;
     }
     let result = pipeline_reply(
         api.control
@@ -258,7 +263,7 @@ async fn configure(
     {
         ingest.invalidate_stream(&stream);
     }
-    result
+    result.map_err(IntoResponse::into_response)
 }
 
 fn validate_sink(sink: &Sink, blocked_authorities: &[String]) -> ApiResult<()> {

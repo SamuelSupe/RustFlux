@@ -42,7 +42,7 @@ impl Databases {
         cmd
     }
 
-    fn execute(&self, sql: &str) -> Result<()> {
+    pub(super) fn execute(&self, sql: &str) -> Result<()> {
         let status = self
             .command(Url::parse(&self.url(false))?)
             .args(["-c", sql])
@@ -51,7 +51,7 @@ impl Databases {
         Ok(())
     }
 
-    fn hold_stream(&self) -> Result<Process> {
+    pub(super) fn hold_lock(&self, statement: &str) -> Result<Process> {
         use std::io::{BufRead, BufReader, Write};
         let mut child = Process(
             self.command(Url::parse(&self.url(false))?)
@@ -60,10 +60,7 @@ impl Databases {
                 .spawn()?,
         );
         let stdin = child.0.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "BEGIN; SELECT pg_advisory_xact_lock(764399,hashtext('held'));"
-        )?;
+        writeln!(stdin, "BEGIN; {statement};")?;
         writeln!(stdin, r"\echo LOCKED")?;
         stdin.flush()?;
         let stdout = BufReader::new(child.0.stdout.take().unwrap());
@@ -80,6 +77,41 @@ impl Databases {
         url.set_path(&self.names[usize::from(fresh)]);
         url.into()
     }
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn watermark_update_does_not_wait_for_another_stream_commit() -> Result<()> {
+    use control_plane::{Command as Cmd, Control, Problem, Reply, Request, ResponseBody};
+    let dbs = Databases::new()?;
+    let control = Control::open_postgres(&dbs.url(false)).await?;
+    let pipeline = serde_json::from_value(serde_json::json!({
+        "shards":1,"parallelism":1,"raw":{"type":"object","prefix":"raw"}
+    }))?;
+    assert!(matches!(
+        control.request(Request::Write(Cmd::Configure {
+            stream: "event".into(), pipeline: Box::new(pipeline), now: None, check_pending_routes: true
+        })).await?,
+        ResponseBody::Write(Reply::Pipeline(reply)) if reply.is_ok()
+    ));
+    let gate = dbs.hold_lock("SELECT pg_advisory_xact_lock_shared(76439912021001); SELECT pg_advisory_xact_lock(764399, hashtext('other'))")?;
+    let watermark = |event_time_ms| {
+        control.request(Request::Write(Cmd::AdvanceWatermark {
+            stream: "event".into(),
+            event_time_ms,
+            now: 0,
+        }))
+    };
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), watermark(10)).await??,
+        ResponseBody::Write(Reply::Unit(Ok(())))
+    ));
+    drop(gate);
+    assert!(matches!(
+        watermark(9).await?,
+        ResponseBody::Write(Reply::Unit(Err(Problem::Conflict)))
+    ));
+    Ok(())
 }
 
 impl Drop for Databases {
@@ -121,7 +153,9 @@ async fn stalled_stream_commit_keeps_other_stream_writable() -> Result<()> {
             Ok(res.status().is_success().then_some(()))
         }).await?;
     }
-    let lock = s3.pg.hold_stream()?;
+    let lock = s3
+        .pg
+        .hold_lock("SELECT pg_advisory_xact_lock(764399,hashtext('held'))")?;
     let body = b"{\"v\":1}".to_vec();
     let pending = tokio::spawn({
         let (client, ingress, bytes) = (http.clone(), ingress.clone(), body.clone());
@@ -150,6 +184,82 @@ async fn stalled_stream_commit_keeps_other_stream_writable() -> Result<()> {
     assert_eq!(
         deliver(&http, &other, "held", "id", NDJSON, "identity", body).await?,
         held
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PostgreSQL and an S3-compatible test bucket"]
+async fn keyless_ingress_rechecks_a_cached_schema_rejected_by_another_revision() -> Result<()> {
+    let s3 = S3::from_env()?;
+    let addresses = (0..3)
+        .map(|_| ReservePort::bind("127.0.0.1:0"))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let ports = addresses
+        .iter()
+        .map(ReservePort::local_addr)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    drop(addresses);
+    let control = format!("http://{}", ports[0]);
+    let _control = Process::start("control", ports[0], &s3, &control)?;
+    let _config_ingress = Process::start("ingest", ports[1], &s3, &control)?;
+    let _cached_ingress = Process::start("ingest", ports[2], &s3, &control)?;
+    let http = Client::builder().timeout(Duration::from_secs(5)).build()?;
+    let configure = |kind| {
+        http.put(format!("http://{}/v1/pipelines/revised", ports[1]))
+            .bearer_auth(ADMIN)
+            .json(&serde_json::json!({
+                "shards":1,"parallelism":1,"raw":{"type":"object","prefix":"raw"},
+                "compute":{"sink":{"type":"object","prefix":"computed"},
+                    "schema":Schema::new(vec![Field::new("v",kind,false)]),"sql":"SELECT v FROM input"}
+            }))
+    };
+    eventually("initial pipeline is online", || async {
+        Ok(configure(DataType::Int64)
+            .send()
+            .await?
+            .status()
+            .is_success()
+            .then_some(()))
+    })
+    .await?;
+    let send = |body: &'static str| {
+        http.post(format!("http://{}/v1/streams/revised/ingest", ports[2]))
+            .bearer_auth(INGEST)
+            .header("content-type", NDJSON)
+            .body(body)
+    };
+    eventually("second ingress online", || async {
+        let response = http
+            .get(format!("http://{}/healthz", ports[2]))
+            .send()
+            .await?;
+        Ok(response.status().is_success().then_some(()))
+    })
+    .await?;
+    let first: Receipt = send(r#"{"v":1}"#)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(first.seq_end, 1);
+    configure(DataType::Utf8).send().await?.error_for_status()?;
+    let second: Receipt = send(r#"{"v":"new"}"#)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(second.seq_start, 2);
+    assert_eq!(
+        send(r#"{"v":1}"#).send().await?.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let state = status(&http, &format!("http://{}", ports[1]), "revised").await?;
+    assert_eq!(
+        (state.high_watermark, state.raw_cursor, state.compute_cursor),
+        (2, 0, 0)
     );
     Ok(())
 }
@@ -224,18 +334,44 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
     assert_eq!(receipts.len(), 2);
     for (i, name) in ["left", "right"].into_iter().enumerate() {
         assert_eq!(receipts[i].as_ref().unwrap().stream_id, name);
+        let unrelated = dbs.hold_lock(
+            "SELECT pg_advisory_xact_lock(764399, hashtext('unrelated'));
+             SELECT pg_advisory_xact_lock_shared(76439912021001)",
+        )?;
         let claim = Cmd::Claim {
             lane: Lane::Raw,
             token: "worker".into(),
             now: 0,
-            renewable: false,
+            renewable: true,
             batch: true,
         };
-        let Reply::Work(first) = client.write(claim.clone()).await? else {
+        let Reply::Work(first) =
+            tokio::time::timeout(Duration::from_secs(3), client.write(claim.clone())).await??
+        else {
             anyhow::bail!("expected work")
         };
         let work = first.context("missing lease")?;
         assert_eq!(work.stream, name);
+        let mut stale = control_plane::WorkId::from(&work);
+        stale.lease_id += 1;
+        assert!(matches!(
+            client
+                .write(Cmd::Renew {
+                    work: stale,
+                    now: 0
+                })
+                .await?,
+            Reply::Unit(Err(Problem::Expired))
+        ));
+        assert!(matches!(
+            client
+                .write(Cmd::Renew {
+                    work: (&work).into(),
+                    now: u64::MAX
+                })
+                .await?,
+            Reply::Unit(Ok(()))
+        ));
         let Reply::Work(replay) = client.write(claim).await? else {
             anyhow::bail!("expected lease replay")
         };
@@ -252,13 +388,14 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
             failure: None,
         };
         assert!(matches!(
-            client.write(done.clone()).await?,
+            tokio::time::timeout(Duration::from_secs(3), client.write(done.clone())).await??,
             Reply::Unit(Ok(()))
         ));
         assert!(matches!(
             client.write(done).await?,
             Reply::Unit(Err(Problem::Expired))
         ));
+        drop(unrelated);
         let Reply::Garbage(keys) = client.write(Cmd::Collect { now: 0 }).await? else {
             anyhow::bail!("expected GC candidates")
         };
@@ -275,6 +412,23 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
             "content_type":NDJSON,"schema_version":null,"receipt":receipts[i].as_ref().unwrap()}}});
         dbs.execute(&format!("INSERT INTO rustflux_catalog_v1(kind,owner,field,body) VALUES(1,'{name}','i:1',convert_to('{input}','UTF8'))"))?;
     }
+    // The previous page ended at the pinned WAL. Its lower neighbor is free after wraparound.
+    let unpinned = format!("wal/{}", Uuid::nil());
+    dbs.execute(&format!(
+        "INSERT INTO rustflux_catalog_v1(kind,owner,field,body)
+         VALUES(2,'{unpinned}','object',convert_to(json_build_object('garbage',true)::text,'UTF8'))"
+    ))?;
+    assert!(
+        matches!(client.write(Cmd::Collect {now:0}).await?, Reply::Garbage(keys) if keys==[unpinned.clone()])
+    );
+    assert!(matches!(
+        client
+            .write(Cmd::Deleted {
+                objects: vec![unpinned]
+            })
+            .await?,
+        Reply::Unit(Ok(()))
+    ));
     for name in ["left", "right"] {
         assert!(
             matches!(client.write(Cmd::Collect {now:0}).await?, Reply::Garbage(keys) if keys.is_empty())
@@ -302,6 +456,160 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
         anyhow::bail!("lost receipt after GC")
     };
     assert_eq!(replayed, receipts);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result<()> {
+    use control_plane::{Command as Cmd, Control, Lane, Reply, Request, ResponseBody, Task};
+    let dbs = Databases::new()?;
+    let mut control = Control::open_postgres(&dbs.url(false)).await?;
+    let local = "http://local".to_owned();
+    let mut client =
+        control_plane::Client::new(Client::new(), vec![local.clone()], INTERNAL.into());
+    client.use_local(local.clone(), control.clone());
+    let mut commits = Vec::new();
+    for (revision, start, end, sql) in [(1, 1, 40, "SELECT 11"), (2, 41, 65, "SELECT 23")] {
+        let pipeline = serde_json::from_value(serde_json::json!({
+            "shards":1,"parallelism":1,"raw":{"type":"object","prefix":"raw"},
+            "compute":{"schema":{"fields":[]},"sink":{"type":"object","prefix":"out"},"sql":sql}
+        }))?;
+        assert!(matches!(client.write(Cmd::Configure {
+                stream:"deep".into(), pipeline:Box::new(pipeline), now:None, check_pending_routes:true
+            }).await?, Reply::Pipeline(p) if p.as_ref().as_ref().is_ok_and(|p| p.revision==revision)));
+        let object = format!("wal/{}", Uuid::now_v7());
+        assert!(matches!(
+            client
+                .write(Cmd::Prepare {
+                    object: object.clone(),
+                    now: 0
+                })
+                .await?,
+            Reply::Unit(Ok(()))
+        ));
+        let parts = (start..=end)
+            .map(|i| {
+                let mut part = raw_part("deep", i);
+                part.revision = revision;
+                part.idem = Some(i.to_string());
+                part.batch_id = i.to_string();
+                part
+            })
+            .collect();
+        let command = Cmd::Commit {
+            object,
+            parts,
+            now: 0,
+            limits: Default::default(),
+        };
+        let Reply::Commit(Ok(receipts)) = client.write(command.clone()).await? else {
+            anyhow::bail!("group commit failed")
+        };
+        assert_eq!(receipts.len(), (end - start + 1) as usize);
+        assert!(receipts.iter().all(|receipt| receipt.is_ok()));
+        commits.push((command, receipts));
+    }
+
+    // The pre-migration catalog already contains pending rows, leases can be granted after restart.
+    dbs.execute(
+        "DROP TRIGGER rustflux_index_batch ON rustflux_catalog_v1;
+        DROP FUNCTION rustflux_index_batch(); DROP INDEX rustflux_stream_summary_idx;
+        ALTER TABLE rustflux_catalog_v1 DROP COLUMN batch_raw, DROP COLUMN batch_compute,
+            DROP COLUMN batch_shard, DROP COLUMN batch_sequence",
+    )?;
+    control = Control::open_postgres(&dbs.url(false)).await?;
+    client.use_local(local, control.clone());
+    control.checkpoint_barrier().await?;
+    let manifest = control
+        .pending_manifest("deep")
+        .await?
+        .context("missing checkpoint")?;
+    let pending = &manifest.shards[&0].pending_inputs;
+    assert_eq!(pending.len(), 65);
+    for (i, item) in pending.iter().enumerate() {
+        assert_eq!(item.data.receipt.seq_start, i as u64 + 1);
+        assert_eq!(
+            item.compute.sql,
+            if i < 40 { "SELECT 11" } else { "SELECT 23" }
+        );
+    }
+    for lane in [Lane::Compute, Lane::Raw] {
+        let mut next = 1;
+        loop {
+            let Reply::Work(work) = client
+                .write(Cmd::Claim {
+                    lane,
+                    token: "drain".into(),
+                    now: 0,
+                    renewable: false,
+                    batch: true,
+                })
+                .await?
+            else {
+                anyhow::bail!("expected work reply")
+            };
+            let Some(work) = *work else { break };
+            let data = match &work.task {
+                Task::Compute {
+                    data,
+                    config,
+                    window: false,
+                    ..
+                } => {
+                    assert_eq!(
+                        config.sql,
+                        if next <= 40 { "SELECT 11" } else { "SELECT 23" }
+                    );
+                    data
+                }
+                Task::Raw { data, .. } => data,
+                _ => anyhow::bail!("unexpected task"),
+            };
+            for batch in std::iter::once(data).chain(&work.following) {
+                assert_eq!(batch.receipt.seq_start, next);
+                next += 1;
+            }
+            if lane == Lane::Compute && data.receipt.seq_start <= 40 {
+                assert!(next <= 41, "a lease crossed a frozen compute plan");
+            }
+            let done = if work.following.is_empty() {
+                Cmd::Complete {
+                    work: (&work).into(),
+                    now: 0,
+                    success: true,
+                    checkpoint: None,
+                    state_limit: None,
+                    failure: None,
+                }
+            } else {
+                Cmd::CompletePrefix {
+                    work: (&work).into(),
+                    delivered: work.following.len() + 1,
+                    now: 0,
+                    failure: None,
+                    checkpoint: None,
+                    state_limit: None,
+                    staged_object: None,
+                    staged_offsets: Vec::new(),
+                }
+            };
+            assert!(matches!(client.write(done).await?, Reply::Unit(Ok(()))));
+        }
+        assert_eq!(next, 66);
+        let ResponseBody::Status(state) = client.request(Request::Status("deep".into())).await?
+        else {
+            anyhow::bail!("expected status")
+        };
+        let state = state.context("missing stream status")?;
+        assert_eq!((state.high_watermark, state.compute_cursor), (65, 65));
+        assert_eq!(state.raw_cursor, if lane == Lane::Raw { 65 } else { 0 });
+    }
+    for (command, receipts) in commits {
+        assert!(
+            matches!(client.write(command).await?, Reply::Commit(Ok(replay)) if replay==receipts)
+        );
+    }
     Ok(())
 }
 
