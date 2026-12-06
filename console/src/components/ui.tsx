@@ -145,7 +145,7 @@ export function Alert({ variant = 'info', children, className = '' }: {
     danger: 'border-crimson-500/35 bg-crimson-500/10 text-crimson-300',
     success: 'border-jade-500/30 bg-jade-500/10 text-jade-300',
   }[variant];
-  return <div className={`rounded-lg border px-4 py-3 text-sm ${styles} ${className}`}>{children}</div>;
+  return <div role={variant === 'danger' ? 'alert' : undefined} className={`rounded-lg border px-4 py-3 text-sm ${styles} ${className}`}>{children}</div>;
 }
 
 export function Modal({ open, onClose, title, children, maxWidth = 'max-w-lg' }: {

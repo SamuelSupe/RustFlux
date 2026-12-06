@@ -230,11 +230,13 @@ Worker 接管时用 PostgreSQL 中最新已确认的游标、WAL 引用和 S3 �
 
 ## 拆分部署与自动伸缩
 
-生产部署分别运行 `control`、`ingest`、`raw` 和 `compute`，并可按需独立部署 `console`（参见 [deploy/console.yaml](deploy/console.yaml)）提供仅含管理接口与 Web 控制台的私有运维入口。构建前端产物 `(cd console && npm ci && npm run build)` 后再编译 `rustflux`，二进制会自动内嵌控制台静态资源（也可用 `RUSTFLUX_CONSOLE_DIR` 指定目录）。`all` 模式默认在 `/console` 提供控制台（可通过 `RUSTFLUX_CONSOLE=0` 关闭），`ingest` 默认不挂载（可通过 `RUSTFLUX_CONSOLE=1` 启用）。跨集群远程连接可在目标节点通过 `RUSTFLUX_CONSOLE_CORS_ORIGIN` 配置显式允许的 Origin 列表。
+生产部署分别运行 `control`、`ingest`、`raw` 和 `compute`。可另行部署 [console](deploy/console.yaml) 作为私有管理入口。升级时先更新 `control` 副本，再部署控制台。`all` 模式默认挂载 `/console/`，可用 `RUSTFLUX_CONSOLE=0` 关闭。独立 `ingest` 可用 `RUSTFLUX_CONSOLE=1` 启用控制台。
+
+从源码构建时，先用 Node.js 24 执行 `(cd console && npm ci && npm run build)`，再编译 `rustflux`。Dockerfile 会自动构建并嵌入前端产物。打开 `/console/` 后用 `RUSTFLUX_ADMIN_TOKEN` 登录，可查看流与游标、校验 SQL 或 DQL、保存 Pipeline 以及处理故障。以 DQL 配置的 Pipeline 会显示实际保存的 SQL，原始 DQL 应保存在配置文件中。跨域配置和清单恢复见[控制台运维说明](docs/operations.md#management-console)。
 
 只有控制服务和本地整合模式 `all` 读取 `RUSTFLUX_POSTGRES_URL`。其他进程使用 `RUSTFLUX_CONTROL_URLS` 访问控制服务，多个地址以逗号分隔。每个控制副本都可以处理业务请求。定时器、Manifest 发布和垃圾回收通过专用 PG 会话锁选出一个执行者。
 
-使用 `kubectl apply -k deploy` 部署两个无盘 PostgreSQL 控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。将示例镜像 `rustflux:0.3.0` 替换为自行构建的镜像地址或摘要，并在命名空间预置下列 Secret。
+使用 `kubectl apply -k deploy` 部署两个无盘 PostgreSQL 控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。将示例镜像 `rustflux:0.4.0` 替换为自行构建的镜像地址或摘要，并在命名空间预置下列 Secret。
 
 | Secret | 键 |
 | --- | --- |

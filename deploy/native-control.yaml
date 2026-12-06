@@ -60,7 +60,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: rustflux
-          image: rustflux:0.3.0
+          image: rustflux:0.4.0
           command: ["/bin/sh", "-ec"]
           args:
             - |

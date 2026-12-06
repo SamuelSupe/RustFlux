@@ -2,3 +2,5 @@
 target
 .rustflux
 .env
+console/node_modules
+console/dist

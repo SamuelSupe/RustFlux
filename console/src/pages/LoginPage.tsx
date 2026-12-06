@@ -48,11 +48,12 @@ export function LoginPage() {
 
         <form onSubmit={(e) => void onSubmit(e)} className="space-y-4">
           <div>
-            <label className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-text-secondary">
+            <label htmlFor="admin-token" className="mb-1.5 flex items-center gap-1.5 text-xs font-medium text-text-secondary">
               <KeyRound className="h-3.5 w-3.5 text-ember-400" />
               {t('login.tokenLabel')}
             </label>
             <input
+              id="admin-token"
               type="password"
               autoFocus
               value={token}
@@ -73,15 +74,17 @@ export function LoginPage() {
             </button>
             {showAdvanced && (
               <div className="mt-2.5 space-y-1.5 rounded-lg border border-border-subtle bg-bg-inset p-3">
-                <label className="block text-xs text-text-secondary">{t('login.baseUrlLabel')}</label>
+                <label htmlFor="cluster-url" className="block text-xs text-text-secondary">{t('login.baseUrlLabel')}</label>
                 <input
+                  id="cluster-url"
                   type="url"
+                  aria-describedby="cluster-url-hint"
                   value={baseUrl}
                   onChange={(e) => setBaseUrl(e.target.value)}
                   placeholder={t('login.baseUrlPlaceholder')}
                   className={`${INPUT_CLS} font-mono text-xs`}
                 />
-                <p className="text-[11px] text-text-muted">{t('login.baseUrlHint')}</p>
+                <p id="cluster-url-hint" className="text-[11px] text-text-muted">{t('login.baseUrlHint')}</p>
               </div>
             )}
           </div>

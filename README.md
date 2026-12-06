@@ -79,6 +79,17 @@ On a fresh stream, the receipt covers sequences **1–2**. After the raw and com
 
 To try native metadata with the same S3 setup, select `RUSTFLUX_META_BACKEND=native`, set `RUSTFLUX_META_DIR` to a dedicated writable directory, and use a fresh S3 root. Existing `all` deployments with `RUSTFLUX_POSTGRES_URL` still use PostgreSQL by default. See the [native deployment and migration guide](docs/operations.md#native-metadata-preview) before moving an existing stream.
 
+## Management console
+
+With Node.js 24, build the web assets before compiling RustFlux. The Dockerfile builds and embeds the assets automatically.
+
+```sh
+(cd console && npm ci && npm run build)
+cargo build --release --locked
+```
+
+Start `rustflux all`, open `http://127.0.0.1:8080/console/`, and sign in with `RUSTFLUX_ADMIN_TOKEN`. Use **Streams & Pipelines** to inspect cursors and edit pipelines. **Validate** checks the pipeline and previews SQL before **Save & Deploy** applies the configuration. See the [operator guide](docs/operations.md#management-console) for the dedicated console role and cross-origin access.
+
 ## Operations
 
 - [Operator guide](docs/operations.md) covers synchronous PostgreSQL, native metadata, KEDA, recovery, and migration.
@@ -94,12 +105,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-To bundle the web management console into the binary before running `cargo build` or `cargo run`:
-
 ```sh
-(cd console && npm ci && npm run build)
+(cd console && npm ci && npm run typecheck && npm test && npm run build)
 ```
-
-In `all` mode, open `http://127.0.0.1:8080/console` and sign in with `RUSTFLUX_ADMIN_TOKEN`. For split deployments, run `rustflux console` (or deploy [deploy/console.yaml](deploy/console.yaml)).
 
 The PostgreSQL and object-storage integration tests use an isolated database and bucket prefix per test. See the [integration test setup](docs/operations.md#integration-tests) for environment variables and required privileges.

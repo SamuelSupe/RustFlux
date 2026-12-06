@@ -161,7 +161,7 @@ export interface TelemetryPoint {
 export function createTelemetryPoint(ov: OverviewResponse, ts = Date.now()): TelemetryPoint {
   let walBacklogBytes = 0;
   let openWindows = 0;
-  const streams: TelemetryPoint['streams'] = {};
+  const streams: TelemetryPoint['streams'] = Object.create(null);
   for (const s of ov.streams) {
     walBacklogBytes += s.wal_backlog_bytes;
     openWindows += s.open_windows;

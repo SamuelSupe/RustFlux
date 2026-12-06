@@ -28,7 +28,7 @@ spec:
       terminationGracePeriodSeconds: 75
       containers:
         - name: rustflux
-          image: rustflux:0.3.0
+          image: rustflux:0.4.0
           args: [ingest]
           envFrom:
             - configMapRef:
@@ -95,7 +95,7 @@ spec:
       terminationGracePeriodSeconds: 75
       containers:
         - name: rustflux
-          image: rustflux:0.3.0
+          image: rustflux:0.4.0
           args: [raw]
           envFrom:
             - configMapRef:
@@ -133,7 +133,7 @@ spec:
       terminationGracePeriodSeconds: 75
       containers:
         - name: rustflux
-          image: rustflux:0.3.0
+          image: rustflux:0.4.0
           args: [compute]
           envFrom:
             - configMapRef:

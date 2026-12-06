@@ -58,6 +58,13 @@ function makeOverview(streams: Status[], clockMs = 1000): OverviewResponse {
 }
 
 describe('Property Tests — Bug-to-Property & Implicit Invariants', () => {
+  it('counts telemetry for streams named after object prototype properties', () => {
+    const previous = makeOverview([makeStatus('__proto__', 6, 0, 0), makeStatus('constructor', 2, 0, 0)]);
+    const current = makeOverview([makeStatus('__proto__', 18, 0, 0), makeStatus('constructor', 6, 0, 0)]);
+    const history = appendTelemetryPoint(appendTelemetryPoint([], previous, 1000), current, 3000);
+    expect(computeIngestRate(history, '__proto__')).toBe(6);
+    expect(computeIngestRate(history)).toBe(8);
+  });
   it('P-F1: parseSha256Input <-> bytesToHex / JSON array roundtrip (500 trials)', () => {
     const rng = makeRng(0x1111);
     for (let t = 0; t < 500; t++) {

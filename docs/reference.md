@@ -24,6 +24,8 @@ Use the ingest bearer token for public writes and the admin bearer token for con
 | `POST /v1/streams/{id}/delivery-failures/{lane}/{shard}/{failure_id}/reroute` | Redirect supported pending deliveries. |
 | `POST /v1/streams/{id}/restore` | In restore mode, import a final suspension manifest using its `epoch` and `sha256` byte array. |
 
+`GET /v1/overview` returns an `ETag` that clients can send in `If-None-Match` to receive `304` for an unchanged response. Send `Cache-Control: no-cache` to refresh the HTTP handler's snapshot before comparing the tag. Management APIs require the admin token, including when called from a separately hosted console.
+
 ## Intake and delivery guarantees
 
 - Intake supports `application/x-ndjson`, Arrow IPC Stream, and [Protobuf Batch](../proto/ingest.proto). Both encoded and decoded requests are capped at 16 MiB, with at most 100,000 records per batch. Apply Arrow compression to the HTTP body with `Content-Encoding`.

@@ -83,11 +83,14 @@ export function OverviewProvider({ children }: { children: React.ReactNode }) {
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(initialOverview ? Date.now() : null);
   const [intervalMs, setIntervalMs] = useState<RefreshIntervalMs>(5000);
   const abortRef = useRef<AbortController | null>(null);
-  const inFlight = useRef(false);
 
   const refresh = useCallback(async (bypassCache = false) => {
-    if (!client || inFlight.current) return;
-    inFlight.current = true;
+    if (!client) return;
+    const previous = abortRef.current;
+    if (previous && !previous.signal.aborted) {
+      if (!bypassCache) return;
+      previous.abort();
+    }
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     try {
@@ -99,11 +102,13 @@ export function OverviewProvider({ children }: { children: React.ReactNode }) {
       setError(null);
       setLastUpdatedAt(now);
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (ctrl.signal.aborted) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      inFlight.current = false;
-      setLoading(false);
+      if (abortRef.current === ctrl) {
+        abortRef.current = null;
+        if (!ctrl.signal.aborted) setLoading(false);
+      }
     }
   }, [client]);
 

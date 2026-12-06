@@ -21,7 +21,11 @@ const Field = ({ label, hint, children }: { label: ReactNode; hint?: ReactNode; 
 );
 
 export function PipelineEditorPage() {
-  const { streamId: editStreamId } = useParams<{ streamId: string }>();
+  const { streamId } = useParams<{ streamId: string }>();
+  return <PipelineEditor key={streamId} editStreamId={streamId} />;
+}
+
+function PipelineEditor({ editStreamId }: { editStreamId?: string }) {
   const isEdit = Boolean(editStreamId);
   const navigate = useNavigate();
   const { t } = useI18n();
@@ -34,6 +38,7 @@ export function PipelineEditorPage() {
   const [state, setState] = useState<EditorState>(initialEditorState);
   const [jsonText, setJsonText] = useState(() => JSON.stringify(buildPayloadFromEditor(initialEditorState()), null, 2));
   const [loading, setLoading] = useState(isEdit);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [validating, setValidating] = useState(false);
   const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -43,18 +48,19 @@ export function PipelineEditorPage() {
 
   useEffect(() => {
     if (!isEdit || !client || !editStreamId) return;
-    let alive = true;
+    const request = new AbortController();
     setLoading(true);
-    client.getPipeline(editStreamId)
+    setLoadError(null);
+    client.getPipeline(editStreamId, request.signal)
       .then((view) => {
-        if (!alive) return;
+        if (request.signal.aborted) return;
         const raw = view.pipeline as unknown as Record<string, unknown>;
         setState(editorStateFromPayload(raw, editStreamId));
         setJsonText(JSON.stringify(raw, null, 2));
       })
-      .catch((ex) => { if (alive) setError(ex instanceof Error ? ex.message : String(ex)); })
-      .finally(() => { if (alive) setLoading(false); });
-    return () => { alive = false; };
+      .catch((ex) => { if (!request.signal.aborted) setLoadError(ex instanceof Error ? ex.message : String(ex)); })
+      .finally(() => { if (!request.signal.aborted) setLoading(false); });
+    return () => request.abort();
   }, [isEdit, client, editStreamId]);
 
   const switchMode = (next: 'visual' | 'json') => {
@@ -89,7 +95,7 @@ export function PipelineEditorPage() {
   }, [idValid, noLane, mode, state, jsonText, t]);
 
   const onValidate = useCallback(async () => {
-    if (!client) return;
+    if (!client || loading || loadError || validating || deploying) return;
     const payload = resolvePayload();
     if (!payload) return;
     setValidating(true); setError(null); setValidResult(null);
@@ -99,7 +105,7 @@ export function PipelineEditorPage() {
       notify('success', t('editor.validationPassed'));
     } catch (ex) { setError(ex instanceof Error ? ex.message : String(ex)); }
     finally { setValidating(false); }
-  }, [client, resolvePayload, trimmedId, notify, t]);
+  }, [client, loading, loadError, validating, deploying, resolvePayload, trimmedId, notify, t]);
 
   const onDeploy = async () => {
     if (!client) return;
@@ -122,6 +128,14 @@ export function PipelineEditorPage() {
   }, [onValidate]);
 
   if (loading) return <div className="py-16 text-center text-sm text-text-muted">{t('common.loading')}</div>;
+  if (loadError) return (
+    <div className="space-y-4">
+      <Link to="/streams" className="inline-flex items-center gap-1 text-xs text-text-muted hover:text-text-primary">
+        <ArrowLeft className="h-3.5 w-3.5" />{t('common.back')}
+      </Link>
+      <Alert variant="danger">{loadError}</Alert>
+    </div>
+  );
 
   return (
     <div className="space-y-5">
