@@ -4,7 +4,7 @@
 
 ## Production topology
 
-Run `control`, `ingest`, `raw`, and `compute` separately. For local development, `all` runs all four together. Each installation uses a dedicated PostgreSQL database and S3 namespace. Data-plane apps use `RUSTFLUX_CONTROL_URLS` to reach one or more control endpoints. Only control apps need the PostgreSQL credentials.
+Run `control`, `ingest`, `raw`, and `compute` separately for a multi-process deployment. For local development, `all` runs all four together. With the PostgreSQL backend, each installation uses a dedicated UTF-8 database and S3 namespace. Data-plane apps use `RUSTFLUX_CONTROL_URLS` to reach one or more control endpoints. Only control apps need the PostgreSQL credentials.
 
 | Component | Deployment requirements |
 | --- | --- |
@@ -26,7 +26,7 @@ Use [the Kubernetes manifests](../deploy/kustomization.yaml) as a starting point
 
 ## Scaling and observability
 
-The `/healthz` endpoint reports process health. Control replicas use `/readyz` to check the database connection and durability configuration. Scrape `/_metrics` with `RUSTFLUX_METRICS_TOKEN` or the internal token when the dedicated token is absent. `rustflux_maintenance_leader` identifies the control replica holding the maintenance session lock.
+The `/healthz` endpoint reports process health. On PostgreSQL control replicas, `/readyz` checks the database connection and durability configuration. Native replicas report ready when they have an active leader or have heard from a leader recently. Scrape `/_metrics` with `RUSTFLUX_METRICS_TOKEN` or the internal token when the dedicated token is absent. `rustflux_maintenance_leader` identifies the control replica running maintenance.
 
 Apply the [KEDA examples](../deploy/keda.yaml) to scale raw and compute pools independently. Set the Prometheus address and scrape label used by the scaler query. Each pool follows `rustflux_worker_demand` for its lane and can reach zero. A `warm` deployment optionally retains ready DataFusion slots. When using the [Warm Pool example](../deploy/warm.yaml), its replicas share capacity across streams.
 
@@ -34,7 +34,7 @@ Set `idle_suspend_ms` to let an inactive job suspend after draining both lanes a
 
 Batch admission and routine garbage collection use indexed receipt counts, deadlines, and references. Garbage collection checks protected references in one lookup per page. The first upgrade from an older PG catalog backfills those fields and the pending-batch indexes under the exclusive catalog lock. Plan for write stalls and extra database and replica WAL space during that migration.
 
-Ingest coalesces closely spaced requests into a shared WAL upload and commit for each stream. Isolated requests keep a 20 ms idle cutoff. Successive arrivals within 70 ms use a 70 ms cutoff and the same 200 ms collection deadline. Each request keeps its own batch identity and receives a durable acknowledgement after the group commits. `RUSTFLUX_INGEST_UPLOADS` limits concurrent WAL upload groups per ingest replica. It defaults to 8 and accepts integers from 1 to 64.
+Ingest coalesces closely spaced requests into a shared WAL upload and commit for each stream. Isolated requests keep a 20 ms idle cutoff. Successive arrivals within 70 ms use a 70 ms cutoff and the same 200 ms collection deadline. Each request keeps its own batch identity and receives a durable acknowledgement after the group commits. `RUSTFLUX_INGEST_UPLOADS` limits concurrent WAL upload groups per ingest replica. It defaults to 16 and accepts integers from 1 to 64.
 
 Watermark updates use the stream's transaction lock. When staged event-time windows are waiting for a watermark and the compute lane is idle, claims return from a catalog hint before taking the database-wide transaction lock. Workers renew their leases through the acknowledgement request. When an internal relay finishes, the same transaction advances the source cursor and starts the expiry countdown for the matching destination receipt.
 
@@ -47,9 +47,19 @@ Pipeline updates validate configured and pending routes together. Rescale, deliv
 Back up PostgreSQL and the corresponding object data. Control process restarts read the latest committed PostgreSQL metadata and continue from its leases, WAL references, and cursors. Regular computation manifests describe a consistent checkpoint. To recover a whole stream into a fresh database, use a **final suspension manifest** with both lanes drained.
 
 1. Freeze ingress and configuration changes, and allow outstanding deliveries and internal relays to finish. Enable `idle_suspend_ms` for the streams being exported. Verify each stream is `suspended`, its raw and compute cursors match its high watermark, and its published checkpoint epoch matches the suspended epoch. Save the checkpoint SHA-256 and all objects it references.
-2. Stop the original installation before reusing its S3 namespace, or copy the recovery artifacts into an isolated prefix. Start control and ingest with an empty PostgreSQL database and `RUSTFLUX_RESTORE_MODE=1`. This disables orphan sweeping during restoration.
+2. Stop the original installation before reusing its S3 namespace, or copy the recovery artifacts into an isolated prefix. Start the destination with a fresh PostgreSQL database or native metadata directory and `RUSTFLUX_RESTORE_MODE=1`. This disables orphan sweeping during restoration.
 3. Restore relay targets before their sources. On `POST /v1/streams/{id}/restore`, send the manifest `epoch` and `sha256` as a 32-element array of integers. Repeat the same request to resume an interrupted upload or recheck a completed restore.
 4. Confirm the high watermark, both cursors, window and watermark state, and retained idempotency receipts. Restart in normal mode and then reopen ingress.
+
+## Native metadata preview
+
+Native metadata uses a local WAL and snapshots. In a replicated cluster, a majority must persist an entry before the leader acknowledges it. Data WAL, checkpoints, and outputs still use S3-compatible storage. Give each control replica an independent persistent volume and retain a majority of the metadata volumes for recovery.
+
+- `rustflux all` uses native metadata when no PostgreSQL URL or explicit backend is configured. Set `RUSTFLUX_META_BACKEND` to `native` or `postgres` to choose explicitly. Native `all` stores metadata in `RUSTFLUX_META_DIR`, defaulting to `.rustflux/meta`. Keep the bind port stable when reopening this directory. For disposable local development, unset PostgreSQL settings and use `RUSTFLUX_STORAGE=memory`. Both object data and the temporary metadata directory start fresh on each process launch.
+- Replicated `control` requires the same `RUSTFLUX_META_PEERS` value on each replica, such as `1=http://control-0:8080,2=http://control-1:8080,3=http://control-2:8080`. Set a unique `RUSTFLUX_META_NODE_ID` and persistent `RUSTFLUX_META_DIR` per replica. The roster and advertised URLs are part of the on-disk cluster identity. For standalone `control`, set `RUSTFLUX_META_SINGLE_NODE=1` and omit the peer roster. When both PostgreSQL and native settings are present, set `RUSTFLUX_META_BACKEND` explicitly.
+- List the control peer URLs in `RUSTFLUX_CONTROL_URLS` for ingest and workers. Followers proxy a control request once to the leader. The client follows a leader hint only when the URL is already configured. Native metadata replication uses the private internal API and token.
+- For Kubernetes, use [the three-replica StatefulSet](../deploy/native-control.yaml) together with [the data plane](../deploy/core.yaml) in one namespace. Provision the same Secrets as for the PostgreSQL manifests, with the exception of `rustflux-postgres`. Replace the example image, then run `kubectl apply -f deploy/native-control.yaml -f deploy/core.yaml`.
+- For a backend migration or a different roster, export and restore a **final suspension manifest** for each stream as described above. Keep the original metadata and object backups together. Start accepting writes on the new backend after checking the restored streams, cursors, and retained receipts.
 
 ### Migrating from OpenRaft
 
@@ -57,15 +67,16 @@ The last OpenRaft version is preserved under `archive/openraft-final`. Follow th
 
 ## Integration tests
 
-Tests use isolated databases and randomized S3 prefixes and launch local child processes, including restart and forced termination cases. Use a dedicated test bucket and a PostgreSQL role with `CREATEDB`. Ensure `psql` is on `PATH`. A local standalone PostgreSQL server needs `RUSTFLUX_PG_ALLOW_STANDALONE=1`. For a durability check, use PostgreSQL with a synchronous standby and leave the standalone flag unset.
+Tests use isolated UTF-8 databases, randomized S3 prefixes, and local child processes. Both metadata backends are exercised with separate control, ingest, and worker processes. Use a dedicated test bucket and a PostgreSQL role with `CREATEDB`. Ensure `psql` is on `PATH`. A local standalone PostgreSQL server needs `RUSTFLUX_PG_ALLOW_STANDALONE=1`. For a durability check, use PostgreSQL with a synchronous standby and leave the standalone flag unset.
 
 ```sh
 RUSTFLUX_TEST_PG_URL='postgresql://test@127.0.0.1/postgres?sslmode=disable' \
+RUSTFLUX_PG_ALLOW_STANDALONE=1 \
 RUSTFLUX_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
 RUSTFLUX_TEST_S3_BUCKET=rustflux-test \
 RUSTFLUX_TEST_S3_ACCESS_KEY='<access-key>' \
 RUSTFLUX_TEST_S3_SECRET_KEY='<secret-key>' \
-cargo test --release --locked --test cluster -- --ignored
+cargo test --release --locked --test cluster -- --ignored --test-threads=1
 ```
 
-Set `RUSTFLUX_TEST_BINARY` to an absolute path to pin the executable under test. The GitHub Actions workflow runs formatting, Clippy, and tests that need no running storage services.
+Run the cluster scenarios serially on a shared development VM to reduce port collisions and contention between timed recovery scenarios. Set `RUSTFLUX_TEST_BINARY` to an absolute path to pin the executable under test. The GitHub Actions workflow runs formatting, Clippy, and tests that need no running storage services.

@@ -95,6 +95,17 @@ impl Stream {
 }
 
 impl Catalog {
+    pub(crate) fn has_due_expirations(&self, now: u64) -> bool {
+        self.expirations.due(now.max(self.clock))
+    }
+
+    pub(crate) fn needs_collect(&self, now: u64) -> bool {
+        let now = now.max(self.clock);
+        self.expirations.due(now)
+            || self.garbage.len() > self.manifest_pins.len() + self.isolated_objects.len()
+            || self.garbage.iter().any(|key| !self.object_pinned(key))
+    }
+
     pub(crate) fn enforce_receipt_cap(&mut self) {
         while self.receipts.len() > MAX_COMMIT_RECEIPTS {
             let Some((deadline, object)) = self.receipt_expirations.pop_first() else {

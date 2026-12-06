@@ -5,7 +5,7 @@
 
 **English** · [简体中文](README.zh-CN.md) · [Operator guide](docs/operations.md) · [Releases](https://github.com/SamuelSupe/RustFlux/releases)
 
-RustFlux accepts batches over HTTP, writes each batch to an S3-compatible write-ahead log, and uses PostgreSQL to commit its sequence and receipt. Independent workers deliver the original data and run SQL through Apache DataFusion. Ingest, control, and workers can restart without local data volumes.
+RustFlux accepts batches over HTTP and writes each batch to an S3-compatible write-ahead log. The control plane commits sequences and receipts using PostgreSQL or the built-in native metadata backend. Independent workers deliver the original data and run SQL through Apache DataFusion.
 
 ## How it works
 
@@ -15,6 +15,7 @@ flowchart LR
     Ingest -->|Conditional PUT| WAL["S3 · WAL and checkpoints"]
     Ingest -->|Commit sequence and receipt| Control["Control API"]
     Control <-->|Transactions| PG["PostgreSQL · metadata and cursors"]
+    Control <-->|Local disk or replicated log| Native["Native metadata · preview"]
     Control -.->|Leases| Raw["Raw worker"]
     Control -.->|Leases| SQL["DataFusion worker"]
     WAL -->|Range GET| Raw
@@ -31,11 +32,11 @@ flowchart LR
 | Streaming compute | Per-batch SQL and [real-time DQL](docs/reference.md#real-time-dql), processing-time and explicit-watermark tumbling windows, incremental aggregation, named inputs, and bounded joins across shards. |
 | Recovery and scaling | Renewable leases, retry or quarantine for SQL failures, rerouting of supported pending deliveries, and worker scale-to-zero with KEDA. |
 
-A `202 Accepted` requires the WAL write and PostgreSQL commit. Retry uncertain requests with the original `X-Idempotency-Key`. Within the one-hour receipt window, the same request returns the original receipt and changed data returns `409 Conflict`. External HTTP receivers need persistent deduplication for single-visible delivery.
+A `202 Accepted` requires the WAL write and a durable metadata commit. Retry uncertain requests with the original `X-Idempotency-Key`. Within the one-hour receipt window, the same request returns the original receipt and changed data returns `409 Conflict`. External HTTP receivers need persistent deduplication for single-visible delivery.
 
 ## Quickstart
 
-Run from the repository root. You need Rust **1.97.1**, a dedicated PostgreSQL database, and an existing S3-compatible bucket that supports conditional PUT and Range GET. The sample uses local PostgreSQL and RustFS. Replace the connection and storage credentials with your development values.
+Run from the repository root. You need Rust **1.97.1**, a dedicated UTF-8 PostgreSQL database, and an existing S3-compatible bucket that supports conditional PUT and Range GET. The sample uses local PostgreSQL and RustFS. Replace the connection and storage credentials with your development values.
 
 ```sh
 export RUSTFLUX_POSTGRES_URL='postgresql://rustflux@127.0.0.1/rustflux?sslmode=disable'
@@ -75,9 +76,11 @@ curl --fail-with-body \
 
 On a fresh stream, the receipt covers sequences **1–2**. After the raw and compute cursors both reach **2**, the bucket contains the original records under `dev/sink/raw/logs/` and a result equivalent to `{"events":2,"total":18}` under `dev/sink/aggregates/logs/`. Resending the batch with `demo-001` returns the same receipt during its retention window.
 
+To try native metadata with the same S3 setup, select `RUSTFLUX_META_BACKEND=native`, set `RUSTFLUX_META_DIR` to a dedicated writable directory, and use a fresh S3 root. Existing `all` deployments with `RUSTFLUX_POSTGRES_URL` still use PostgreSQL by default. See the [native deployment and migration guide](docs/operations.md#native-metadata-preview) before moving an existing stream.
+
 ## Operations
 
-- [Operator guide](docs/operations.md) covers sizing, synchronous PostgreSQL, KEDA, recovery, and migration from OpenRaft.
+- [Operator guide](docs/operations.md) covers synchronous PostgreSQL, native metadata, KEDA, recovery, and migration.
 - [HTTP and SQL reference](docs/reference.md) covers the API, sink behavior, idempotency, and window semantics.
 - [Kubernetes examples](deploy/kustomization.yaml) deploy two stateless control replicas and separate ingest, raw, and compute workloads.
 - [简体中文手册](README.zh-CN.md) covers setup, API, SQL, deployment, and recovery.

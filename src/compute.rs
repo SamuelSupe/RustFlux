@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, ensure};
 use arrow_schema::{Schema, SchemaRef};
@@ -9,13 +9,16 @@ use datafusion::{
     arrow::{
         array::ArrayData, buffer::Buffer, json::LineDelimitedWriter, record_batch::RecordBatch,
     },
+    catalog::streaming::StreamingTable,
     datasource::MemTable,
     execution::{
+        SendableRecordBatchStream, TaskContext,
         context::SQLOptions,
         disk_manager::{DiskManagerBuilder, DiskManagerMode},
         memory_pool::{FairSpillPool, MemoryConsumer, MemoryReservation},
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
+    physical_plan::{execute_stream, memory::MemoryStream, streaming::PartitionStream},
     prelude::{DataFrame, SessionConfig, SessionContext},
 };
 use futures::TryStreamExt;
@@ -226,8 +229,55 @@ pub async fn aggregate(
     aggregate_batch(runtime, config, vec![inputs], previous, max_state_bytes).await
 }
 
-/// Reuse one DataFusion session for the window and enforce the checkpoint budget
-/// after each input so that grouping a lease cannot change which batch fails.
+/// Dynamic partition backing a `StreamingTable` so a single compiled DataFusion physical
+/// `ExecutionPlan` can be re-executed across every input in a batched incremental lease with
+/// zero SQL re-parsing and zero logical/physical re-optimization.
+#[derive(Debug)]
+struct SwappablePartition {
+    schema: SchemaRef,
+    batches: RwLock<Vec<RecordBatch>>,
+}
+
+impl SwappablePartition {
+    fn new(schema: SchemaRef) -> Self {
+        Self {
+            schema,
+            batches: RwLock::new(Vec::new()),
+        }
+    }
+
+    fn set(&self, batches: Vec<RecordBatch>) {
+        *self.batches.write().expect("swappable partition write") = batches;
+    }
+
+    fn clear(&self) {
+        self.batches
+            .write()
+            .expect("swappable partition write")
+            .clear();
+    }
+}
+
+impl PartitionStream for SwappablePartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let batches = self
+            .batches
+            .read()
+            .expect("swappable partition read")
+            .clone();
+        Box::pin(
+            MemoryStream::try_new(batches, self.schema.clone(), None)
+                .expect("swappable memory stream"),
+        )
+    }
+}
+
+/// Compile the partial & merge DataFusion physical plans ONCE for the batched lease, then
+/// execute them per input while enforcing the exact per-step materialize and encode budgets.
 pub async fn aggregate_batch(
     runtime: Arc<RuntimeEnv>,
     config: &Compute,
@@ -243,14 +293,65 @@ pub async fn aggregate_batch(
         .len()
         .checked_sub(1)
         .context("empty incremental lease")?;
-    let ctx = session(runtime.clone());
+
+    let input_schema = batch_inputs[0].schema(None)?;
+    let partial_source = Arc::new(SwappablePartition::new(input_schema.clone()));
+    let partial_ctx = session(runtime.clone());
+    partial_ctx.register_table(
+        "input",
+        Arc::new(StreamingTable::try_new(
+            input_schema,
+            vec![partial_source.clone()],
+        )?),
+    )?;
+    let options = SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false);
+    for stage in &config.stages {
+        ensure!(
+            table_name(&stage.name) && !partial_ctx.table_exist(stage.name.as_str())?,
+            "invalid or duplicate stage name {}",
+            stage.name
+        );
+        let view = partial_ctx
+            .sql_with_options(&stage.sql, options)
+            .await
+            .with_context(|| format!("invalid stage {}", stage.name))?;
+        partial_ctx.register_table(stage.name.as_str(), view.into_view())?;
+    }
+    let partial_df = partial_ctx
+        .sql_with_options(&spec.partial_sql, options)
+        .await?;
+    let step_schema = state_schema(&partial_df);
+    let partial_plan = partial_df.create_physical_plan().await?;
+    let partial_task_ctx = partial_ctx.task_ctx();
+
+    let merge_source = Arc::new(SwappablePartition::new(step_schema.clone()));
+    let merge_ctx = session(runtime.clone());
+    merge_ctx.register_table(
+        "input",
+        Arc::new(StreamingTable::try_new(
+            step_schema.clone(),
+            vec![merge_source.clone()],
+        )?),
+    )?;
+    let merge_df = merge_ctx.sql_with_options(&spec.merge_sql, options).await?;
+    let merge_plan = merge_df.create_physical_plan().await?;
+    let merge_task_ctx = merge_ctx.task_ctx();
+
     let mut state = previous;
     let limit = StatePhase::Materialize.limit(max_state_bytes);
+    let mut memory = StateMemory::default();
 
-    for (i, inputs) in batch_inputs.into_iter().enumerate() {
+    for (i, mut inputs) in batch_inputs.into_iter().enumerate() {
         let input_reservation = reserve_inputs(&runtime, &inputs)?;
-        let partial = plan_in(&ctx, inputs, &config.stages, &spec.partial_sql).await?;
-        let step_schema = state_schema(&partial);
+        let (_, input_batches) = inputs
+            .0
+            .remove("input")
+            .context("missing primary input table")?;
+        partial_source.set(input_batches);
+
         let mut combined = match state.take() {
             Some((previous_schema, batches)) => {
                 ensure!(
@@ -261,8 +362,8 @@ pub async fn aggregate_batch(
             }
             None => Vec::new(),
         };
-        let mut partial = partial.execute_stream().await?;
-        let mut memory = StateMemory::default();
+        let mut partial = execute_stream(partial_plan.clone(), partial_task_ctx.clone())?;
+        memory.clear();
         for batch in &combined {
             memory.observe(batch, limit)?;
         }
@@ -271,30 +372,42 @@ pub async fn aggregate_batch(
             combined.push(batch.with_schema(step_schema.clone())?);
         }
         drop(partial);
-        for name in std::iter::once("input")
-            .chain(config.inputs.keys().map(String::as_str))
-            .chain(config.stages.iter().map(|stage| stage.name.as_str()))
-        {
-            let _ = ctx.deregister_table(name);
-        }
+        partial_source.clear();
         drop(input_reservation);
 
-        let merge_inputs = Inputs::single(step_schema.clone(), combined);
-        let merge_reservation = reserve_inputs(&runtime, &merge_inputs)?;
-        let merged = plan_in(&ctx, merge_inputs, &[], &spec.merge_sql).await?;
-        let mut merged = merged.execute_stream().await?;
-        let mut writer = crate::checkpoint::Encoder::new(step_schema.clone(), max_state_bytes)?;
-        while let Some(batch) = merged.try_next().await? {
-            writer.write(&batch.with_schema(step_schema.clone())?)?;
+        let merge_bytes: usize = combined
+            .iter()
+            .map(RecordBatch::get_array_memory_size)
+            .sum();
+        let merge_reservation =
+            MemoryConsumer::new("rustflux_inputs").register(&runtime.memory_pool);
+        if merge_bytes > 0 {
+            merge_reservation.try_grow(merge_bytes)?;
         }
-        drop(merged);
-        let _ = ctx.deregister_table("input");
-        drop(merge_reservation);
-        let encoded = writer.finish()?;
+        merge_source.set(combined);
+        let mut merged = execute_stream(merge_plan.clone(), merge_task_ctx.clone())?;
         if i == last {
-            return Ok(encoded);
+            let mut writer = crate::checkpoint::Encoder::new(step_schema.clone(), max_state_bytes)?;
+            while let Some(batch) = merged.try_next().await? {
+                writer.write(&batch.with_schema(step_schema.clone())?)?;
+            }
+            drop(merged);
+            merge_source.clear();
+            drop(merge_reservation);
+            return writer.finish();
         }
-        state = Some(crate::checkpoint::decode(encoded)?);
+        let mut next_batches = Vec::new();
+        let mut size = crate::checkpoint::SizeCheck::new(&step_schema, max_state_bytes)?;
+        while let Some(batch) = merged.try_next().await? {
+            let batch = batch.with_schema(step_schema.clone())?;
+            size.write(&batch)?;
+            next_batches.push(batch);
+        }
+        size.finish()?;
+        drop(merged);
+        merge_source.clear();
+        drop(merge_reservation);
+        state = Some((step_schema.clone(), next_batches));
     }
     unreachable!("the last input returns its checkpoint")
 }
@@ -306,6 +419,10 @@ struct StateMemory {
 }
 
 impl StateMemory {
+    fn clear(&mut self) {
+        self.allocations.clear();
+        self.bytes = 0;
+    }
     fn observe(&mut self, batch: &RecordBatch, limit: usize) -> Result<()> {
         for column in batch.columns() {
             self.observe_array(&column.to_data());
@@ -566,6 +683,56 @@ mod tests {
                 })
             ),
             "{error:#}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn bench_incremental_aggregate_batch() -> Result<()> {
+        let config: Compute = serde_json::from_value(serde_json::json!({
+            "sql": "SELECT key, total FROM input ORDER BY key",
+            "window_ms": 60000,
+            "incremental": {
+                "partial_sql": "SELECT key, SUM(v) AS total FROM input GROUP BY key",
+                "merge_sql": "SELECT key, SUM(total) AS total FROM input GROUP BY key"
+            },
+            "schema": {"fields": [
+                {"name": "key", "data_type": "Utf8", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}},
+                {"name": "v", "data_type": "Int64", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}}
+            ]},
+            "sink": {"type": "object", "prefix": "out"}
+        }))?;
+        let rt = runtime()?;
+        let make_inputs = || -> Result<Vec<Inputs>> {
+            let mut out = Vec::with_capacity(32);
+            for b in 0..32usize {
+                let keys = Arc::new(datafusion::arrow::array::StringArray::from(
+                    (0..256)
+                        .map(|i| format!("key-{:04}", (b * 13 + i) % 512))
+                        .collect::<Vec<_>>(),
+                ));
+                let vals = Arc::new(Int64Array::from_iter_values(0..256));
+                let batch = RecordBatch::try_from_iter([("key", keys as _), ("v", vals as _)])?;
+                out.push(Inputs::single(batch.schema(), vec![batch]));
+            }
+            Ok(out)
+        };
+        let rounds = 5usize;
+        let start = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for _ in 0..rounds {
+            let buf = aggregate_batch(rt.clone(), &config, make_inputs()?, None, 16 * 1024 * 1024)
+                .await?;
+            total_bytes += buf.len();
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "BENCH incremental_aggregate_batch: {}x32 inputs in {:.2?} ({:.1} batches/s, bytes={})",
+            rounds,
+            elapsed,
+            (rounds * 32) as f64 / elapsed.as_secs_f64(),
+            total_bytes
         );
         Ok(())
     }

@@ -42,7 +42,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: rustflux
-          image: rustflux:0.2.1-pg
+          image: rustflux:0.3.0
           args: [control]
           envFrom:
             - configMapRef:

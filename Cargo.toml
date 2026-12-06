@@ -3,7 +3,7 @@ members = ["crates/control-plane", "crates/wal-format"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.97"
 
@@ -47,6 +47,7 @@ lz4_flex = "0.13"
 opendal = { version = "=0.57.0", default-features = false, features = ["services-s3", "services-memory", "executors-tokio", "reqwest-rustls-tls"] }
 prost = "0.14"
 subtle = "2"
+tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wal-format = { path = "crates/wal-format" }
 zstd = "0.13"

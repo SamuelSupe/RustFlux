@@ -36,7 +36,7 @@ const GROUP_IDLE: Duration = Duration::from_millis(20);
 const GROUP_BUSY_IDLE: Duration = Duration::from_millis(70);
 const HOT_SHARD_REQUESTS: usize = 16;
 const GROUP_REQUESTS: usize = 64;
-const DEFAULT_UPLOADS: usize = 8;
+const DEFAULT_UPLOADS: usize = 16;
 const DEFAULT_INGEST_CONCURRENCY: usize = 256;
 const PIPELINE_CACHE_TTL: Duration = Duration::from_millis(500);
 const MAX_CACHED_PIPELINES: usize = 4096;
@@ -199,6 +199,17 @@ impl Ingest {
         routed: Option<&serde_json::Value>,
     ) -> Result<CachedPipeline> {
         {
+            let cache = self.cache.read().expect("ingest cache read lock");
+            if let Some(existing) = cache.pipelines.get(stream)
+                && existing.config.revision == config.revision
+                && existing.config.pipeline == config.pipeline
+                && existing.routed_schema_raw.as_ref() == routed
+                && existing.fetched_at.elapsed() < PIPELINE_CACHE_TTL / 2
+            {
+                return Ok(existing.clone());
+            }
+        }
+        {
             let mut cache = self.cache.write().expect("ingest cache write lock");
             if let Some(existing) = cache.pipelines.get_mut(stream)
                 && existing.config.revision == config.revision
@@ -336,62 +347,68 @@ pub async fn handle(
         Some(Ok(schema)) => Some(schema.clone()),
         _ => None,
     };
-    let (body, payload_sha256, digest, capacity, request_slot, fused_count) =
-        tokio::task::spawn_blocking(move || {
-            let body = match payload::decompress(&body, &encoding)
-                .map_err(|err| ApiError::invalid(err.to_string()))?
-            {
-                Some(decoded) => Bytes::from(decoded),
-                None => body,
-            };
-            if body.len() > MAX_PAYLOAD_BYTES {
-                return Err(too_large());
-            }
-            let capacity = queue
-                .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
-                .map_err(|_| ApiError::busy())?;
-            let mut payload_hash = Sha256::new();
-            let mut hash = Sha256::new();
-            if let Some(time) = event_time_ms {
-                hash.update(b"rustflux-event-time-v1\0");
-                hash.update(time.to_le_bytes());
-            }
-            if let Some(source) = input_source {
-                hash.update(b"rustflux-input-source-v1\0");
-                hash.update((source.len() as u64).to_le_bytes());
-                hash.update(source);
-            }
-            for value in [
-                Some(media.as_str()),
-                partition_key.as_deref(),
-                schema_label.as_deref(),
-            ] {
-                let value = value.unwrap_or_default();
-                hash.update((value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            // Feed both SHA-256 hashers in cache-sized chunks so large payloads stay L1/L2 resident.
-            for chunk in body.chunks(16 * 1024) {
-                payload_hash.update(chunk);
-                hash.update(chunk);
-            }
-            let payload_sha256: [u8; 32] = payload_hash.finalize().into();
-            let digest: [u8; 32] = hash.finalize().into();
-            let fused_count = fused_schema.map(|schema| {
-                payload::count(&body, &media, schema)
-                    .map_err(|err| ApiError::invalid(err.to_string()))
-            });
-            Ok::<_, ApiError>((
-                body,
-                payload_sha256,
-                digest,
-                capacity,
-                request_slot,
-                fused_count,
-            ))
-        })
-        .await
-        .map_err(|err| ApiError::unavailable(err.into()))??;
+    let inline_fast = (encoding.is_empty() || encoding == "identity")
+        && body.len() <= 8 * 1024
+        && fused_schema.as_ref().is_none_or(Option::is_none);
+    let prepare_body = move || {
+        let body = match payload::decompress(&body, &encoding)
+            .map_err(|err| ApiError::invalid(err.to_string()))?
+        {
+            Some(decoded) => Bytes::from(decoded),
+            None => body,
+        };
+        if body.len() > MAX_PAYLOAD_BYTES {
+            return Err(too_large());
+        }
+        let capacity = queue
+            .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
+            .map_err(|_| ApiError::busy())?;
+        let mut payload_hash = Sha256::new();
+        let mut hash = Sha256::new();
+        if let Some(time) = event_time_ms {
+            hash.update(b"rustflux-event-time-v1\0");
+            hash.update(time.to_le_bytes());
+        }
+        if let Some(source) = input_source {
+            hash.update(b"rustflux-input-source-v1\0");
+            hash.update((source.len() as u64).to_le_bytes());
+            hash.update(source);
+        }
+        for value in [
+            Some(media.as_str()),
+            partition_key.as_deref(),
+            schema_label.as_deref(),
+        ] {
+            let value = value.unwrap_or_default();
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value);
+        }
+        // Feed both SHA-256 hashers in cache-sized chunks so large payloads stay L1/L2 resident.
+        for chunk in body.chunks(16 * 1024) {
+            payload_hash.update(chunk);
+            hash.update(chunk);
+        }
+        let payload_sha256: [u8; 32] = payload_hash.finalize().into();
+        let digest: [u8; 32] = hash.finalize().into();
+        let fused_count = fused_schema.map(|schema| {
+            payload::count(&body, &media, schema).map_err(|err| ApiError::invalid(err.to_string()))
+        });
+        Ok::<_, ApiError>((
+            body,
+            payload_sha256,
+            digest,
+            capacity,
+            request_slot,
+            fused_count,
+        ))
+    };
+    let (body, payload_sha256, digest, capacity, request_slot, fused_count) = if inline_fast {
+        prepare_body()?
+    } else {
+        tokio::task::spawn_blocking(prepare_body)
+            .await
+            .map_err(|err| ApiError::unavailable(err.into()))??
+    };
 
     let mut capacity = Some(capacity);
     let mut request_slot = Some(request_slot);
@@ -823,7 +840,7 @@ async fn persist(
         limits: Default::default(),
     };
     let mut last_error = anyhow!("could not confirm WAL commit");
-    for delay_ms in [0u64, 100, 250, 500] {
+    for delay_ms in [0u64, 100, 250, 500, 1000] {
         if delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
         }

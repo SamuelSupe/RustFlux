@@ -43,6 +43,49 @@ impl Encoder {
     }
 }
 
+pub struct SizeCheck(StreamWriter<CountingOutput>);
+
+impl SizeCheck {
+    pub fn new(schema: &SchemaRef, budget: usize) -> Result<Self> {
+        let output = CountingOutput { budget, written: 0 };
+        Ok(Self(
+            StreamWriter::try_new(output, schema).map_err(encode_error)?,
+        ))
+    }
+
+    pub fn write(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.0.write(batch).map_err(encode_error)
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.0.finish().map_err(encode_error)
+    }
+}
+
+struct CountingOutput {
+    budget: usize,
+    written: usize,
+}
+
+impl Write for CountingOutput {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let size = self.written.saturating_add(data.len());
+        if size > self.budget {
+            return Err(io::Error::other(StateLimit {
+                phase: StatePhase::Encode,
+                limit_bytes: self.budget,
+                observed_bytes: size,
+            }));
+        }
+        self.written = size;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn encode_error(error: ArrowError) -> anyhow::Error {
     if let ArrowError::IoError(_, io) = &error
         && let Some(limit) = io

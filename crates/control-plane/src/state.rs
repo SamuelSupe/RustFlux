@@ -56,6 +56,10 @@ pub(crate) struct Catalog {
     transient_objects: HashSet<String>,
     #[serde(skip)]
     lease_tokens: LeaseTokens,
+    /// Active streams per lane (`[Raw, Compute]`), ordered by `(last_claim, stream_name)` for
+    /// O(1)/O(log S) fair scheduling without scanning idle streams.
+    #[serde(skip)]
+    active_lanes: [BTreeSet<(u64, String)>; 2],
 }
 
 #[derive(Deserialize, Serialize)]
@@ -99,6 +103,10 @@ struct Stream {
     pending_routes: PendingRoutes,
     #[serde(skip)]
     compute_plan: Option<Arc<Compute>>,
+    #[serde(skip)]
+    backlog_batches: [usize; 2],
+    #[serde(skip)]
+    in_active_lanes: [bool; 2],
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -616,53 +624,134 @@ impl Catalog {
         let mut accepted = 0;
         let mut wakes = 0;
         let mut results = Vec::with_capacity(parts.len());
-        for part in parts {
-            if let Some(relay) = &part.relay
-                && !self.valid_relay(relay, &part)
-            {
-                let duplicate = self.streams.get(&part.stream).and_then(|stream| {
+        let same_stream_no_relay = parts.first().is_some_and(|first| {
+            parts
+                .iter()
+                .all(|p| p.relay.is_none() && p.stream == first.stream)
+        });
+        if same_stream_no_relay {
+            let stream_name = parts[0].stream.clone();
+            if let Some(stream) = self.streams.get_mut(&stream_name) {
+                let has_compute = stream.config.pipeline.compute.is_some();
+                let mut compute_active = if !has_compute {
+                    true
+                } else if stream.backlog_batches[Lane::Compute.index()] == 0
+                    && stream.window_totals.count == 0
+                {
+                    false
+                } else {
                     stream
-                        .receipt(&relay_key(&relay.batch_id), part.digest, now)
-                        .transpose()
-                });
-                results.push(duplicate.unwrap_or(Err(Problem::Expired)));
-                continue;
-            }
-            let result = self
-                .streams
-                .get_mut(&part.stream)
-                .ok_or(Problem::NotFound)
-                .and_then(|stream| {
+                        .shards
+                        .values()
+                        .any(|shard| shard.next(Lane::Compute).is_some())
+                };
+                for part in parts {
                     let shard_id = part.shard;
-                    let idle = stream.config.pipeline.compute.is_some()
-                        && !stream
-                            .shards
-                            .values()
-                            .any(|shard| shard.next(Lane::Compute).is_some());
-                    let (receipt, is_new) = stream.accept(
-                        &object,
-                        part,
-                        now,
-                        limits,
-                        &mut self.window_timers,
-                        &mut self.expirations,
-                    )?;
-                    if is_new {
-                        accepted += 1;
-                        if stream.config.pipeline.compute.is_some() {
-                            let shard = &stream.shards[&shard_id];
-                            stream.track_input(
-                                shard_id,
-                                &shard.batches[&receipt.seq_start],
-                                &mut self.transient_objects,
-                            );
+                    let idle = has_compute && !compute_active;
+                    let result = stream
+                        .accept(
+                            &object,
+                            part,
+                            now,
+                            limits,
+                            &mut self.window_timers,
+                            &mut self.expirations,
+                        )
+                        .map(|(receipt, is_new)| {
+                            if is_new {
+                                accepted += 1;
+                                if has_compute {
+                                    let shard = &stream.shards[&shard_id];
+                                    stream.track_input(
+                                        shard_id,
+                                        &shard.batches[&receipt.seq_start],
+                                        &mut self.transient_objects,
+                                    );
+                                    if !compute_active && shard.next(Lane::Compute).is_some() {
+                                        compute_active = true;
+                                    }
+                                }
+                                stream.wake_job(WakeSource::Input, now, log_index);
+                                wakes += u64::from(idle);
+                            }
+                            receipt
+                        });
+                    results.push(result);
+                }
+                if accepted > 0 {
+                    for lane in [Lane::Raw, Lane::Compute] {
+                        let idx = lane.index();
+                        if !stream.in_active_lanes[idx] && stream.has_lane_work(lane) {
+                            stream.in_active_lanes[idx] = true;
+                            self.active_lanes[idx]
+                                .insert((stream.last_claim[idx], stream_name.clone()));
                         }
-                        stream.wake_job(WakeSource::Input, now, log_index);
-                        wakes += u64::from(idle);
                     }
-                    Ok(receipt)
-                });
-            results.push(result);
+                }
+            } else {
+                results.resize_with(parts.len(), || Err(Problem::NotFound));
+            }
+        } else {
+            for part in parts {
+                if let Some(relay) = &part.relay
+                    && !self.valid_relay(relay, &part)
+                {
+                    let duplicate = self.streams.get(&part.stream).and_then(|stream| {
+                        stream
+                            .receipt(&relay_key(&relay.batch_id), part.digest, now)
+                            .transpose()
+                    });
+                    results.push(duplicate.unwrap_or(Err(Problem::Expired)));
+                    continue;
+                }
+                let result = self
+                    .streams
+                    .get_mut(&part.stream)
+                    .ok_or(Problem::NotFound)
+                    .and_then(|stream| {
+                        let shard_id = part.shard;
+                        let idle = stream.config.pipeline.compute.is_some()
+                            && (stream.backlog_batches[Lane::Compute.index()] == 0
+                                && stream.window_totals.count == 0
+                                || !stream
+                                    .shards
+                                    .values()
+                                    .any(|shard| shard.next(Lane::Compute).is_some()));
+                        let (receipt, is_new) = stream.accept(
+                            &object,
+                            part,
+                            now,
+                            limits,
+                            &mut self.window_timers,
+                            &mut self.expirations,
+                        )?;
+                        if is_new {
+                            accepted += 1;
+                            if stream.config.pipeline.compute.is_some() {
+                                let shard = &stream.shards[&shard_id];
+                                stream.track_input(
+                                    shard_id,
+                                    &shard.batches[&receipt.seq_start],
+                                    &mut self.transient_objects,
+                                );
+                            }
+                            stream.wake_job(WakeSource::Input, now, log_index);
+                            wakes += u64::from(idle);
+                            for lane in [Lane::Raw, Lane::Compute] {
+                                let idx = lane.index();
+                                if !stream.in_active_lanes[idx] && stream.has_lane_work(lane) {
+                                    stream.in_active_lanes[idx] = true;
+                                    self.active_lanes[idx].insert((
+                                        stream.last_claim[idx],
+                                        receipt.stream_id.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        Ok(receipt)
+                    });
+                results.push(result);
+            }
         }
         self.warm.wake(wakes, now);
         if accepted == 0 {
@@ -917,6 +1006,8 @@ impl Catalog {
                     }
                 }
                 shard.progress_mut(work.lane).backlog.remove(start, length);
+                stream.backlog_batches[work.lane.index()] =
+                    stream.backlog_batches[work.lane.index()].saturating_sub(1);
             }
             Target::Window(key) => retired_window = Some((work.shard, key)),
         }
@@ -979,6 +1070,7 @@ impl Catalog {
                 },
             );
         }
+        self.sync_stream_activity(&work.stream);
         Ok(())
     }
 
@@ -1093,7 +1185,18 @@ impl Stream {
             isolated: BTreeMap::new(),
             pending_routes: PendingRoutes::default(),
             compute_plan: config.pipeline.compute.clone().map(Arc::new),
+            backlog_batches: [0, 0],
+            in_active_lanes: [false, false],
             config,
+        }
+    }
+
+    fn has_lane_work(&self, lane: Lane) -> bool {
+        match lane {
+            Lane::Raw => self.backlog_batches[Lane::Raw.index()] > 0,
+            Lane::Compute => {
+                self.backlog_batches[Lane::Compute.index()] > 0 || self.window_totals.count > 0
+            }
         }
     }
 
@@ -1288,12 +1391,14 @@ impl Stream {
                 .raw
                 .backlog
                 .insert(receipt.seq_start, part.frame.length);
+            self.backlog_batches[Lane::Raw.index()] += 1;
         }
         if config.compute.is_some() {
             shard
                 .compute
                 .backlog
                 .insert(receipt.seq_start, part.frame.length);
+            self.backlog_batches[Lane::Compute.index()] += 1;
         }
         if let Some((target, input)) = config.raw.as_ref().and_then(Sink::stream_input) {
             self.pending_routes.insert(target, input);

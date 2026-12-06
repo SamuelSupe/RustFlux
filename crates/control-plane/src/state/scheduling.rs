@@ -78,7 +78,10 @@ impl Catalog {
     }
 
     pub(super) fn rebuild_backlogs(&mut self) {
-        for stream in self.streams.values_mut() {
+        self.active_lanes[0].clear();
+        self.active_lanes[1].clear();
+        for (name, stream) in &mut self.streams {
+            stream.backlog_batches = [0, 0];
             for shard in stream.shards.values_mut() {
                 shard.raw.backlog = Default::default();
                 shard.compute.backlog = Default::default();
@@ -86,10 +89,39 @@ impl Catalog {
                     let bytes = pending.data.frame.length;
                     if pending.raw.is_some() {
                         shard.raw.backlog.insert(start, bytes);
+                        stream.backlog_batches[Lane::Raw.index()] += 1;
                     }
                     if pending.compute.is_some() {
                         shard.compute.backlog.insert(start, bytes);
+                        stream.backlog_batches[Lane::Compute.index()] += 1;
                     }
+                }
+            }
+            for lane in [Lane::Raw, Lane::Compute] {
+                let idx = lane.index();
+                let active = stream.has_lane_work(lane);
+                stream.in_active_lanes[idx] = active;
+                if active {
+                    self.active_lanes[idx].insert((stream.last_claim[idx], name.clone()));
+                }
+            }
+        }
+    }
+
+    pub(super) fn sync_stream_activity(&mut self, name: &str) {
+        let Some(stream) = self.streams.get_mut(name) else {
+            return;
+        };
+        for lane in [Lane::Raw, Lane::Compute] {
+            let idx = lane.index();
+            let active = stream.has_lane_work(lane);
+            if active != stream.in_active_lanes[idx] {
+                stream.in_active_lanes[idx] = active;
+                let key = (stream.last_claim[idx], name.to_owned());
+                if active {
+                    self.active_lanes[idx].insert(key);
+                } else {
+                    self.active_lanes[idx].remove(&key);
                 }
             }
         }
@@ -103,7 +135,46 @@ impl Catalog {
                 .first()
                 .is_some_and(|timer| timer.0 <= now))
             || self.existing_lease(lane, token, now).is_some()
-            || self.candidate(lane, now).is_some()
+            || self.has_claimable_work(lane, now)
+    }
+
+    fn has_claimable_work(&self, lane: Lane, now: u64) -> bool {
+        for (_, name) in &self.active_lanes[lane.index()] {
+            let Some(stream) = self.streams.get(name) else {
+                continue;
+            };
+            if !stream.job_accepts_claims()
+                || lane == Lane::Compute && stream.rescaling_from.is_some()
+            {
+                continue;
+            }
+            let parallelism = usize::from(stream.config.pipeline.parallelism);
+            let total_shards = stream.shards.len();
+            let mut active = 0usize;
+            let mut found_ready = false;
+            for (seen, shard) in stream.shards.values().enumerate() {
+                let progress = shard.progress(lane);
+                if progress.leased(now) {
+                    active += 1;
+                    if active >= parallelism {
+                        found_ready = false;
+                        break;
+                    }
+                    continue;
+                }
+                if !found_ready && progress.retry_at <= now && shard.next(lane).is_some() {
+                    found_ready = true;
+                    let remaining = total_shards - seen - 1;
+                    if active + remaining < parallelism {
+                        return true;
+                    }
+                }
+            }
+            if found_ready {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) fn pg_raw_claim_shard(&self, token: &str, now: u64) -> Option<(&str, u16)> {
@@ -119,28 +190,38 @@ impl Catalog {
         let mut best: Option<(&str, u16, Target)> = None;
         let mut best_stream_claim = u64::MAX;
         let mut best_shard_attempt = u64::MAX;
-        for (name, stream) in &self.streams {
+        for &(stream_claim, ref name) in &self.active_lanes[lane.index()] {
+            // `active_lanes` is ordered ascending by `(last_claim, stream_name)`, so once we have
+            // found a valid candidate at `best_stream_claim`, no later higher claim can beat it.
+            if stream_claim > best_stream_claim {
+                break;
+            }
+            if stream_claim == best_stream_claim && best_shard_attempt == 0 {
+                break;
+            }
+            let Some(stream) = self.streams.get(name) else {
+                continue;
+            };
             if !stream.job_accepts_claims()
                 || lane == Lane::Compute && stream.rescaling_from.is_some()
             {
                 continue;
             }
-            let stream_claim = stream.last_claim[lane.index()];
-            if stream_claim > best_stream_claim {
-                continue;
-            }
-            let active = stream
-                .shards
-                .values()
-                .filter(|shard| shard.progress(lane).leased(now))
-                .count();
-            if active >= usize::from(stream.config.pipeline.parallelism) {
-                continue;
-            }
+            let parallelism = usize::from(stream.config.pipeline.parallelism);
+            let mut active = 0usize;
+            let mut saturated = false;
             let mut stream_best: Option<(u16, Target, u64)> = None;
             for (&id, shard) in &stream.shards {
                 let progress = shard.progress(lane);
-                if progress.leased(now) || progress.retry_at > now {
+                if progress.leased(now) {
+                    active += 1;
+                    if active >= parallelism {
+                        saturated = true;
+                        break;
+                    }
+                    continue;
+                }
+                if progress.retry_at > now {
                     continue;
                 }
                 if stream_best
@@ -153,7 +234,8 @@ impl Catalog {
                     stream_best = Some((id, target, progress.last_attempt));
                 }
             }
-            if let Some((id, target, attempt)) = stream_best
+            if !saturated
+                && let Some((id, target, attempt)) = stream_best
                 && (stream_claim < best_stream_claim
                     || (stream_claim == best_stream_claim && attempt < best_shard_attempt))
             {
@@ -237,7 +319,13 @@ impl Catalog {
         self.lease_tokens.insert(lane, &name, id, &lease);
         progress.lease = Some(lease);
         progress.last_attempt = now;
-        stream.last_claim[lane.index()] = now;
+        let lane_idx = lane.index();
+        let old_claim = stream.last_claim[lane_idx];
+        stream.last_claim[lane_idx] = now;
+        if old_claim != now && stream.in_active_lanes[lane_idx] {
+            self.active_lanes[lane_idx].remove(&(old_claim, name.clone()));
+            self.active_lanes[lane_idx].insert((now, name));
+        }
         if let Some(job) = &mut stream.job
             && matches!(job.phase, JobPhase::Waking)
         {

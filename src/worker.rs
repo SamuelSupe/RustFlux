@@ -71,7 +71,7 @@ impl Worker {
         let completion = async {
             let command = self.execute_lease(&mut work).await;
             let mut last_error = None;
-            for delay_ms in [0u64, 100, 250] {
+            for delay_ms in [0u64, 100, 250, 500, 1000] {
                 if delay_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }

@@ -272,6 +272,16 @@ async fn objects(op: &Operator, prefix: &str) -> Result<Vec<String>> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires an S3-compatible test bucket"]
 async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<()> {
+    verify_replicated_wal(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires PostgreSQL and an S3-compatible test bucket"]
+async fn native_wal_survives_failover_and_isolates_output_lanes() -> Result<()> {
+    verify_replicated_wal(true).await
+}
+
+async fn verify_replicated_wal(native: bool) -> Result<()> {
     let s3 = S3::from_env()?;
     let op = s3.operator()?;
     let ports = (0..7)
@@ -288,7 +298,25 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
         .map(|addr| format!("http://{addr}"))
         .collect::<Vec<_>>()
         .join(",");
-    let start_control = |i: usize| Process::start("control", addrs[i], &s3, &control_urls);
+    let meta_dirs = tempfile::tempdir()?;
+    let peers = control_addrs
+        .iter()
+        .enumerate()
+        .map(|(index, addr)| format!("{}=http://{addr}", index + 1))
+        .collect::<Vec<_>>()
+        .join(",");
+    let start_control = |i: usize| -> Result<Process> {
+        let mut command = Process::command("control", addrs[i], &s3, &control_urls);
+        if native {
+            command
+                .env_remove("RUSTFLUX_POSTGRES_URL")
+                .env("RUSTFLUX_META_BACKEND", "native")
+                .env("RUSTFLUX_META_PEERS", &peers)
+                .env("RUSTFLUX_META_NODE_ID", (i + 1).to_string())
+                .env("RUSTFLUX_META_DIR", meta_dirs.path().join(i.to_string()));
+        }
+        Ok(Process(command.spawn()?))
+    };
     let mut cluster = vec![
         Some(start_control(0)?),
         Some(start_control(1)?),
@@ -403,6 +431,18 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
             .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
+    let oversized_zstd = zstd::bulk::compress(&vec![0; wal_format::MAX_PAYLOAD_BYTES + 1], 1)?;
+    assert_eq!(
+        h2.post(format!("{ingress}/v1/streams/logs/ingest"))
+            .bearer_auth(INGEST)
+            .header("content-type", NDJSON)
+            .header("content-encoding", "zstd")
+            .body(oversized_zstd)
+            .send()
+            .await?
+            .status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
 
     // Start near a window boundary to leave time to stop the compute pool before the timer fires.
     let remaining = 8_000 - control_plane::now_ms() % 8_000;
@@ -410,7 +450,9 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
         sleep(Duration::from_millis(remaining + 100)).await;
     }
     let lines = b"{\"value\":1}\n{\"value\":2}\n{\"value\":3}\n";
-    let zip = zstd::stream::encode_all(lines.as_slice(), 1)?;
+    let split = lines.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    let mut zip = zstd::bulk::compress(&lines[..split], 1)?;
+    zip.extend(zstd::bulk::compress(&lines[split..], 1)?);
     let (one, retry) = tokio::join!(
         deliver(
             &h2,
@@ -444,10 +486,9 @@ async fn replicated_wal_survives_failover_and_isolates_output_lanes() -> Result<
     let due = staged.next_fire_ts.context("window has no timer")?;
     assert!(control_plane::now_ms() < due);
     drop(cluster[first_leader].take());
-    let new_leader = eventually(
-        "another control replica acquires the maintenance lock",
-        || async { Ok(Some(leader(&http, control_addrs).await?.0)) },
-    )
+    let new_leader = eventually("another control replica takes over maintenance", || async {
+        Ok(Some(leader(&http, control_addrs).await?.0))
+    })
     .await?;
     assert_ne!(new_leader, first_leader);
     cluster[first_leader] = Some(start_control(first_leader)?);

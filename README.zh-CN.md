@@ -2,11 +2,11 @@
 
 [English](README.md) · **简体中文** · [英文运维指南](docs/operations.md) · [版本发布](https://github.com/SamuelSupe/RustFlux/releases)
 
-RustFlux 接收 HTTP 批量数据，将 WAL 写入 S3 兼容对象存储。原始投递和 DataFusion SQL 计算分别消费同一份 WAL。控制元数据由 PostgreSQL 持久化，接入、控制服务与 Worker 均可无本地数据卷运行。
+RustFlux 接收 HTTP 批量数据，将 WAL 写入 S3 兼容对象存储。原始投递和 DataFusion SQL 计算分别消费同一份 WAL。控制面可使用 PostgreSQL，或使用内置的原生元数据后端（预览）。
 
 ## 在 OrbStack 中运行
 
-从仓库根目录执行以下命令。本项目已在 OrbStack Linux 中验证。准备 Rust 1.97.1、一个专用 PostgreSQL 数据库，以及一个支持条件 PUT、强一致读写和 Range GET 的 S3 兼容 Bucket。每套部署独占数据库和对象根前缀。
+从仓库根目录执行以下命令。准备 Rust 1.97.1、一个专用 UTF-8 PostgreSQL 数据库，以及一个支持条件 PUT、强一致读写和 Range GET 的 S3 兼容 Bucket。每套部署独占数据库和对象根前缀。
 
 ```sh
 export RUSTFLUX_POSTGRES_URL='postgresql://rustflux@127.0.0.1/rustflux?sslmode=disable'
@@ -44,6 +44,12 @@ curl --fail-with-body \
 ```
 
 结果分别写入 S3 根前缀下的 `sink/raw/logs/` 和 `sink/aggregates/logs/`。本地直连用 h2c 或 HTTP/1.1，公网部署由网关终止 TLS 并对外提供 HTTP/2。
+
+## 原生元数据后端（预览）
+
+`all` 模式在配置了 `RUSTFLUX_POSTGRES_URL` 时继续使用 PostgreSQL。未配置数据库时，`all` 默认将元数据写入本地 `.rustflux/meta`，可用 `RUSTFLUX_META_DIR` 指定目录。以显式的 `RUSTFLUX_META_BACKEND=native` 运行新实例时，请使用独立的元数据目录和 S3 根前缀。仅在本地临时验证时使用 `RUSTFLUX_STORAGE=memory`，该模式的对象和元数据随进程重启清空。
+
+三个 `control` 副本通过固定成员列表和各自的 PVC 复制元数据。单独运行一个原生 `control` 副本需要设置 `RUSTFLUX_META_SINGLE_NODE=1`。参见[部署、故障恢复和后端迁移说明](docs/operations.md#native-metadata-preview)。
 
 ## PostgreSQL 提交与故障切换
 
@@ -96,7 +102,7 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS rustflux_stream_operations_idx
 - `202 Accepted` 表示对象 PUT 成功且批次元数据已通过控制面提交。流内序列从 1 开始，依据提交顺序分配，`seq_end` 为含尾端的记录序列。使用 `X-Partition-Key` 固定分片，分片内按提交顺序消费。
 - 幂等键由控制面按 Stream 保存一小时，重放原回执不会延长有效期。每个 Stream 最多保留 262,144 个幂等键。满额时，新键返回 `429` 并附带 `Retry-After: 1`，已有键仍可重放或返回冲突。回执到期腾出名额后即可写入。未提供幂等键的请求不占用名额。升级已有控制面时，如果可能触及此上限，先暂停写入，待全部控制副本升级后恢复，以确保各节点采用同一准入规则。相同请求可跨进程、跨主库切换 重试并取得相同回执。相同键对应不同解压后载荷、媒体类型、分片键或 schema 版本时返回 `409`。`X-Schema-Version` 是转发标签，计算 schema 根据提交时的配置版本决定。
 - `429` 表示接入处理或待提交队列容量已满，或达到每流 WAL 积压和单窗口限额。`Retry-After: 1` 单位为秒。接入为读取、解压和解析保留并发额度，客户端断开时额度随后台处理结束释放。组提交前的载荷受单独的字节预算约束。网络中断和 `503` 时使用原幂等键重试。`413` 表示请求超出体积限制。
-- 接入获得上传槽位后，最多再等 200 毫秒收集同组请求。达到 64 个请求或累计输入达到 8 MiB 时，立即封装 WAL。孤立请求的空闲截止时间为 20 毫秒。相邻请求在 70 毫秒内到达时改用 70 毫秒的空闲截止时间。若任一流的分片已积累 16 个请求，该组继续收集，直到达到容量或 200 毫秒上限。对象写入和控制面提交所用的时间另计。每个接入副本默认并发执行 8 组 WAL 上传，可通过 `RUSTFLUX_INGEST_UPLOADS` 调整，实际范围为 1–64。
+- 接入获得上传槽位后，最多再等 200 毫秒收集同组请求。达到 64 个请求或累计输入达到 8 MiB 时，立即封装 WAL。孤立请求的空闲截止时间为 20 毫秒。相邻请求在 70 毫秒内到达时改用 70 毫秒的空闲截止时间。若任一流的分片已积累 16 个请求，该组继续收集，直到达到容量或 200 毫秒上限。对象写入和控制面提交所用的时间另计。每个接入副本默认并发执行 16 组 WAL 上传，可通过 `RUSTFLUX_INGEST_UPLOADS` 调整，实际范围为 1–64。
 - WAL 对象包含跨流混排的独立 Zstd 帧、SHA-256 摘要和尾部索引。计算和原始通路只做各自需要的 Range GET。包含多个流或分片的对象在所有引用均被确认后删除。接入预先登记上传意向，失效且未提交的上传由 GC 回收。Bucket 生命周期规则需保留未消费的 WAL、当前检查点及隔离输入引用的对象。
 - 控制面分别维护双路待处理序列和字节计数，状态查询和计算领取可跳过只在原始通路积压的批次。Worker 重试相同领取令牌时直接定位当前租约。上传意向、组提交回执和幂等记录按到期时间分批回收。持有 PostgreSQL 会话锁的控制副本负责后台对象回收。数据库连接断开后其他控制副本可接管。
 - 同分片的小批次可以共用一次租约和一次控制面确认。Worker 按原顺序逐批投递，每组上限为 16 批、未压缩输入合计 1 MiB，单个大批次仍可独立执行。同一 WAL 中物理相邻的帧可合并 Range GET，逐帧校验。原始通路要求目标一致，计算通路还要求计算计划和投递配置一致。窗口输入暂存和增量状态更新可在同一租约内成组执行。增量更新逐批检查状态预算。窗口关闭计算和原始通路的 Stream 中继按单项领取。
@@ -221,7 +227,7 @@ Worker 接管时用 PostgreSQL 中最新已确认的游标、WAL 引用和 S3 �
 
 生产部署分别运行 `control`、`ingest`、`raw` 和 `compute`。只有控制服务和本地整合模式 `all` 读取 `RUSTFLUX_POSTGRES_URL`。其他进程使用 `RUSTFLUX_CONTROL_URLS` 访问控制服务，多个地址以逗号分隔。每个控制副本都可以处理业务请求。定时器、Manifest 发布和垃圾回收通过专用 PG 会话锁选出一个执行者。
 
-使用 `kubectl apply -k deploy` 部署两个无盘控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。所有角色应将示例镜像 `rustflux:0.2.1-pg` 替换为已构建的 PG 版本镜像或其摘要，并在命名空间预置下列 Secret。
+使用 `kubectl apply -k deploy` 部署两个无盘 PostgreSQL 控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。将示例镜像 `rustflux:0.3.0` 替换为自行构建的镜像地址或摘要，并在命名空间预置下列 Secret。
 
 | Secret | 键 |
 | --- | --- |
@@ -281,5 +287,5 @@ RUSTFLUX_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
 RUSTFLUX_TEST_S3_BUCKET=rustflux-test \
 RUSTFLUX_TEST_S3_ACCESS_KEY='<access-key>' \
 RUSTFLUX_TEST_S3_SECRET_KEY='<secret-key>' \
-cargo test --locked --test cluster -- --ignored
+cargo test --release --locked --test cluster -- --ignored --test-threads=1
 ```

@@ -122,6 +122,43 @@ impl Drop for Databases {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires PostgreSQL and an S3-compatible test bucket"]
+async fn all_mode_keeps_the_existing_postgres_catalog() -> Result<()> {
+    use control_plane::{Command as Cmd, Control, Reply, Request, ResponseBody};
+
+    let s3 = S3::from_env()?;
+    let pg_url = s3.pg.url(false);
+    let control = Control::open_postgres(&pg_url).await?;
+    let pipeline = serde_json::from_value(serde_json::json!({
+        "shards": 1, "parallelism": 1, "raw": {"type": "object", "prefix": "raw"}
+    }))?;
+    assert!(matches!(
+        control.request(Request::Write(Cmd::Configure {
+            stream: "existing".into(), pipeline: Box::new(pipeline), now: None,
+            check_pending_routes: true,
+        })).await?,
+        ResponseBody::Write(Reply::Pipeline(result)) if result.is_ok()
+    ));
+
+    let addr = ReservePort::bind("127.0.0.1:0")?.local_addr()?;
+    let ingress = format!("http://{addr}");
+    let meta = tempfile::tempdir()?;
+    let _all = Process(
+        Process::command("all", addr, &s3, &ingress)
+            .env("RUSTFLUX_POSTGRES_URL", pg_url)
+            .env("RUSTFLUX_META_DIR", meta.path())
+            .spawn()?,
+    );
+    let http = Client::builder().timeout(Duration::from_secs(2)).build()?;
+    eventually(
+        "serve the existing PostgreSQL pipeline from all mode",
+        || async { Ok(Some(status(&http, &ingress, "existing").await?)) },
+    )
+    .await?;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires PostgreSQL and an S3-compatible test bucket"]
 async fn stalled_stream_commit_keeps_other_stream_writable() -> Result<()> {

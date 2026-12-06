@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{Cursor, Read};
 
 use anyhow::{Result, ensure};
@@ -143,6 +144,41 @@ pub fn footer(data: &[u8]) -> Result<Vec<IndexEntry>> {
     Ok(entries)
 }
 
+thread_local! {
+    static TLS_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
+    static TLS_COMPRESSOR: RefCell<Option<ZstdCompressor>> = const { RefCell::new(None) };
+}
+
+fn bulk_decompress_with_limit(compressed: &[u8], max_bytes: usize) -> Option<Result<Vec<u8>>> {
+    let size = match zstd::zstd_safe::get_frame_content_size(compressed) {
+        Ok(Some(size)) => size,
+        _ => return None,
+    };
+    if size > max_bytes as u64 {
+        return Some(Err(anyhow::anyhow!("compressed payload exceeds limit")));
+    }
+    let size = size as usize;
+    // Guard against a crafted header claiming a huge frame from tiny input bytes.
+    if size > compressed.len().saturating_mul(64).max(256 * 1024) {
+        return None;
+    }
+    Some(TLS_DECOMPRESSOR.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let dec = match borrow.as_mut() {
+            Some(dec) => dec,
+            None => {
+                let mut created = zstd::bulk::Decompressor::new()?;
+                created.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(24))?;
+                borrow.insert(created)
+            }
+        };
+        let mut out = Vec::with_capacity(size);
+        dec.decompress_to_buffer(compressed, &mut out)?;
+        ensure!(out.len() <= max_bytes, "compressed payload exceeds limit");
+        Ok(out)
+    }))
+}
+
 pub fn decode(frame: &Frame, compressed: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         compressed.len() as u64 == frame.length,
@@ -152,17 +188,23 @@ pub fn decode(frame: &Frame, compressed: &[u8]) -> Result<Vec<u8>> {
         frame.original_len <= MAX_PAYLOAD_BYTES as u64,
         "invalid WAL payload length"
     );
-    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))?;
-    decoder.window_log_max(24)?;
-    // Cap upfront allocation using the compressed size so corrupt headers cannot force 16 MiB allocs.
-    let prealloc = compressed
-        .len()
-        .saturating_mul(4)
-        .min(frame.original_len as usize);
-    let mut payload = Vec::with_capacity(prealloc);
-    decoder
-        .take(frame.original_len + 1)
-        .read_to_end(&mut payload)?;
+    let payload =
+        if let Some(res) = bulk_decompress_with_limit(compressed, frame.original_len as usize) {
+            res?
+        } else {
+            let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(compressed))?;
+            decoder.window_log_max(24)?;
+            // Cap upfront allocation using the compressed size so corrupt headers cannot force 16 MiB allocs.
+            let prealloc = compressed
+                .len()
+                .saturating_mul(4)
+                .min(frame.original_len as usize);
+            let mut payload = Vec::with_capacity(prealloc);
+            decoder
+                .take(frame.original_len + 1)
+                .read_to_end(&mut payload)?;
+            payload
+        };
     ensure!(
         payload.len() as u64 == frame.original_len,
         "WAL payload length mismatch"
@@ -170,6 +212,75 @@ pub fn decode(frame: &Frame, compressed: &[u8]) -> Result<Vec<u8>> {
     let checksum: [u8; 32] = Sha256::digest(&payload).into();
     ensure!(checksum == frame.sha256, "WAL checksum mismatch");
     Ok(payload)
+}
+
+pub struct ZstdCompressor {
+    inner: zstd::bulk::Compressor<'static>,
+    scratch: Vec<u8>,
+}
+
+impl ZstdCompressor {
+    pub fn new(level: i32) -> Result<Self> {
+        Ok(Self {
+            inner: zstd::bulk::Compressor::new(level)?,
+            scratch: Vec::new(),
+        })
+    }
+
+    pub fn compress(&mut self, data: &[u8]) -> Result<&[u8]> {
+        let bound = zstd::zstd_safe::compress_bound(data.len());
+        if self.scratch.len() < bound {
+            self.scratch.resize(bound, 0);
+        }
+        let written = self.inner.compress_to_buffer(data, &mut self.scratch)?;
+        Ok(&self.scratch[..written])
+    }
+}
+
+pub fn zstd_compress(data: &[u8], level: i32) -> Result<Vec<u8>> {
+    if level == 1 {
+        return TLS_COMPRESSOR.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            let comp = match borrow.as_mut() {
+                Some(comp) => comp,
+                None => borrow.insert(ZstdCompressor::new(1)?),
+            };
+            Ok(comp.compress(data)?.to_vec())
+        });
+    }
+    Ok(zstd::bulk::compress(data, level)?)
+}
+
+pub fn zstd_decompress(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(res) = bulk_decompress_with_limit(data, max_bytes) {
+        return res;
+    }
+    let mut decoder = zstd::stream::read::Decoder::new(Cursor::new(data))?;
+    decoder.window_log_max(24)?;
+    let prealloc = data.len().saturating_mul(4).min(max_bytes).min(1024 * 1024);
+    let mut out = Vec::with_capacity(prealloc);
+    decoder.take((max_bytes + 1) as u64).read_to_end(&mut out)?;
+    ensure!(out.len() <= max_bytes, "compressed payload exceeds limit");
+    Ok(out)
+}
+
+pub fn zstd_write_stream<W: std::io::Write>(
+    writer: W,
+    level: i32,
+    write_fn: impl FnOnce(&mut dyn std::io::Write) -> Result<()>,
+) -> Result<W> {
+    let mut encoder = zstd::stream::write::Encoder::new(writer, level)?;
+    write_fn(&mut encoder)?;
+    Ok(encoder.finish()?)
+}
+
+pub fn zstd_read_stream<R: Read, T>(
+    reader: R,
+    read_fn: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T> {
+    let mut decoder = zstd::stream::read::Decoder::new(reader)?;
+    decoder.window_log_max(24)?;
+    read_fn(&mut decoder)
 }
 
 #[cfg(test)]
@@ -244,6 +355,45 @@ mod tests {
             let end = start + entry.frame.length as usize;
             assert_eq!(decode(&entry.frame, &data[start..end])?, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_wal_frame_decode() -> Result<()> {
+        let payload = br#"{"ts":1733450000,"level":"info","service":"payments","region":"us-east-1","latency_ms":14.2,"tags":["prod","v2"],"meta":{"req_id":"abc-123","retry":0}}"#.repeat(6);
+        let mut writer = Writer::new();
+        let frame = writer.push(
+            BatchHeader {
+                stream: "logs".into(),
+                batch_id: "b-1".into(),
+                shard: 0,
+                records: 6,
+                created_ms: 1,
+                content_type: NDJSON.into(),
+                schema_version: None,
+                event_time_ms: None,
+                source: None,
+                partition: None,
+            },
+            &payload,
+        )?;
+        let data = writer.finish()?;
+        let range = &data[frame.offset as usize..(frame.offset + frame.length) as usize];
+        let iters = 20_000usize;
+        let start = std::time::Instant::now();
+        let mut total = 0usize;
+        for _ in 0..iters {
+            total += decode(&frame, range)?.len();
+        }
+        let elapsed = start.elapsed();
+        eprintln!(
+            "BENCH wal_frame_decode: {} frames in {:.2?} ({:.0} frames/s, total={})",
+            iters,
+            elapsed,
+            iters as f64 / elapsed.as_secs_f64(),
+            total
+        );
         Ok(())
     }
 }

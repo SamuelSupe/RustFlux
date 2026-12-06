@@ -6,9 +6,13 @@ use control_plane::Data;
 use opendal::{Buffer, ErrorKind, Operator, services};
 use tokio::time::timeout;
 
-pub fn from_env() -> Result<Operator> {
+pub fn from_env(allow_memory: bool) -> Result<Operator> {
     if env::var("RUSTFLUX_STORAGE").as_deref() == Ok("memory") {
-        anyhow::bail!("the PostgreSQL backend requires persistent S3-compatible object storage");
+        ensure!(
+            allow_memory,
+            "memory object storage is only allowed in single-node 'all' mode"
+        );
+        return Ok(Operator::new(services::Memory::default())?.finish());
     }
 
     let bucket = env::var("RUSTFLUX_S3_BUCKET").context("RUSTFLUX_S3_BUCKET is required")?;

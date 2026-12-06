@@ -1884,3 +1884,141 @@ fn full_stream_preserves_receipts_across_concurrent_admission_and_expiry() -> an
     ));
     Ok(())
 }
+
+#[test]
+#[ignore = "benchmark"]
+fn bench_catalog_can_claim_and_commit() -> anyhow::Result<()> {
+    let mut catalog = Catalog::default();
+    let compute_pipe = |shards: u16| Pipeline {
+        shards,
+        parallelism: shards,
+        autoscale: false,
+        idle_suspend_ms: None,
+        max_backlog_bytes: 64 * 1024 * 1024,
+        window_budget: Default::default(),
+        max_state_bytes: default_state_bytes(),
+        raw: Some(Sink::Object {
+            prefix: "raw".into(),
+        }),
+        compute: Some(Compute {
+            sink: Sink::Object {
+                prefix: "out".into(),
+            },
+            sql: "SELECT 1".into(),
+            schema: serde_json::Value::Null,
+            window_ms: None,
+            event_time: false,
+            global_window: false,
+            stages: Vec::new(),
+            inputs: Default::default(),
+            incremental: None,
+        }),
+    };
+    for i in 0..200u32 {
+        let name = format!("s-{i:03}");
+        catalog
+            .configure(
+                name.clone(),
+                compute_pipe(32),
+                Some(1),
+                u64::from(i + 1),
+                true,
+            )
+            .unwrap();
+        let wal = format!("wal/init-{i}");
+        catalog.prepare(wal.clone(), 10).unwrap();
+        let parts: Vec<Part> = (0..32u16)
+            .map(|shard| Part {
+                stream: name.clone(),
+                revision: 1,
+                shard,
+                batch_id: format!("init-{i}-{shard}"),
+                idem: None,
+                digest: [1; 32],
+                records: 1,
+                content_type: NDJSON.into(),
+                schema_version: None,
+                event_time_ms: None,
+                source: None,
+                partition: None,
+                relay: None,
+                frame: Frame {
+                    offset: 8,
+                    length: 16,
+                    original_len: 32,
+                    sha256: [1; 32],
+                },
+            })
+            .collect();
+        catalog
+            .commit(wal, parts, 10, u64::from(i + 1000), CommitLimits::CURRENT)
+            .unwrap();
+    }
+
+    let claim_iters = 5_000usize;
+    let t0 = std::time::Instant::now();
+    let mut hits = 0usize;
+    for _ in 0..claim_iters {
+        if catalog.can_claim(Lane::Raw, "worker-x", 20) {
+            hits += 1;
+        }
+    }
+    let dt_claim = t0.elapsed();
+    eprintln!(
+        "BENCH catalog_can_claim (200x32 shards): {} calls in {:.2?} ({:.0} calls/s, hits={})",
+        claim_iters,
+        dt_claim,
+        claim_iters as f64 / dt_claim.as_secs_f64(),
+        hits
+    );
+
+    catalog
+        .configure("hot".into(), compute_pipe(64), Some(1), 5000, true)
+        .unwrap();
+    let commit_rounds = 500usize;
+    let t1 = std::time::Instant::now();
+    for r in 0..commit_rounds {
+        let wal = format!("wal/hot-{r}");
+        catalog.prepare(wal.clone(), 100 + r as u64).unwrap();
+        let parts: Vec<Part> = (0..64u16)
+            .map(|shard| Part {
+                stream: "hot".into(),
+                revision: 1,
+                shard,
+                batch_id: format!("hot-{r}-{shard}"),
+                idem: None,
+                digest: [2; 32],
+                records: 1,
+                content_type: NDJSON.into(),
+                schema_version: None,
+                event_time_ms: None,
+                source: None,
+                partition: None,
+                relay: None,
+                frame: Frame {
+                    offset: 8,
+                    length: 16,
+                    original_len: 32,
+                    sha256: [2; 32],
+                },
+            })
+            .collect();
+        catalog
+            .commit(
+                wal,
+                parts,
+                100 + r as u64,
+                6000 + r as u64,
+                CommitLimits::CURRENT,
+            )
+            .unwrap();
+    }
+    let dt_commit = t1.elapsed();
+    eprintln!(
+        "BENCH catalog_commit (64 parts x 64 shards): {} commits in {:.2?} ({:.0} commits/s)",
+        commit_rounds,
+        dt_commit,
+        commit_rounds as f64 / dt_commit.as_secs_f64()
+    );
+    Ok(())
+}

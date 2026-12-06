@@ -67,7 +67,7 @@ Set `compute.schema` to an Arrow Schema serialized as JSON. The [example pipelin
 - `inputs` registers up to eight named inputs. Send `X-Input-Source` to choose one. Co-locate related inputs by partition key for shard-local joins. `global_window: true` gathers inputs from all shards at close under a single lease. A global window shares a limit of 32 MiB of input, 100,000 records, and 512 batches. Event-time targets receive direct ingestion.
 - `stages` registers up to 16 ordered read-only SQL views. For a shard-local single-input window, `incremental.partial_sql` and `incremental.merge_sql` maintain Arrow state. Keep their output columns and types aligned. The final SQL then reads the merged state as `input`.
 - `window_budget` limits open windows and retained input bytes across the whole stream. The defaults are 1,024 windows and 256 MiB. A window retains its budget through input checkpointing until output acknowledgement or quarantine. `max_state_bytes` independently limits each incremental state generation, including intermediate generations when a lease groups several input batches. Check `window_usage`, `compute_blocked`, and `open_windows` in the status API.
-- Window state and manifests are persisted in the object store. PostgreSQL binds references to published state and maintains the latest acknowledged cursors.
+- Window state and manifests are persisted in the object store. The metadata backend binds references to published state and maintains the latest acknowledged cursors.
 
 ## Repair or reroute a delivery
 

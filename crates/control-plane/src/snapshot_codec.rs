@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::sync::Arc;
 
 use serde::de::{DeserializeOwned, Error, MapAccess, Visitor, value::MapAccessDeserializer};
@@ -59,6 +59,20 @@ pub(crate) fn read<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
     DECODE.with(|slot| *slot.borrow_mut() = Some(mode));
     let _scope = Decoding;
     Ok(serde_json::from_slice(body)?)
+}
+
+/// Decode a streaming snapshot from disk/zstd without buffering the entire uncompressed document.
+pub(crate) fn read_reader<T: DeserializeOwned>(input: impl Read) -> anyhow::Result<T> {
+    let mut input = BufReader::with_capacity(64 * 1024, input);
+    let mode = if input.fill_buf()?.starts_with(MAGIC) {
+        input.consume(MAGIC.len());
+        DecodePlans::Compact(Vec::new())
+    } else {
+        DecodePlans::Legacy(HashMap::new())
+    };
+    DECODE.with(|slot| *slot.borrow_mut() = Some(mode));
+    let _scope = Decoding;
+    Ok(serde_json::from_reader(input)?)
 }
 
 pub(crate) fn encode_with_table<T>(indices: HashMap<usize, u64>, encode: impl FnOnce() -> T) -> T {

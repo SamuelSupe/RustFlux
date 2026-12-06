@@ -90,14 +90,14 @@ fn is_retryable_pg_error(err: &anyhow::Error, reused_before_commit: bool) -> boo
 }
 
 #[derive(Clone)]
-pub struct Control {
+pub(crate) struct PgControl {
     pool: Arc<Pool>,
     maintenance: Arc<AtomicBool>,
     standalone: bool,
 }
 
-impl Control {
-    pub async fn open_postgres(url: &str) -> Result<Self> {
+impl PgControl {
+    pub(crate) async fn open_postgres(url: &str) -> Result<Self> {
         let control = Self {
             pool: Arc::new(Pool::new(url)?),
             maintenance: Arc::new(AtomicBool::new(false)),
@@ -152,7 +152,7 @@ impl Control {
         Ok(())
     }
 
-    pub async fn ready(&self) -> Result<()> {
+    pub(crate) async fn ready(&self) -> Result<()> {
         for attempt in 0..=MAX_PG_RETRIES {
             let mut conn = self.pool.get().await?;
             let reused = conn.is_reused();
@@ -178,7 +178,7 @@ impl Control {
         unreachable!("retry loop returns")
     }
 
-    pub async fn collect_page(&self) -> Result<(Vec<String>, bool)> {
+    pub(crate) async fn collect_page(&self) -> Result<(Vec<String>, bool)> {
         for attempt in 0..=MAX_PG_RETRIES {
             let mut conn = self.pool.get().await?;
             let reused = conn.is_reused();
@@ -591,7 +591,7 @@ impl Control {
         unreachable!("retry loop returns")
     }
 
-    pub async fn request(&self, request: Request) -> Result<ResponseBody> {
+    pub(crate) async fn request(&self, request: Request) -> Result<ResponseBody> {
         match request {
             Request::Write(cmd) => Ok(ResponseBody::Write(self.write(cmd).await?)),
             Request::Status(name) => {
@@ -650,22 +650,16 @@ impl Control {
         }
     }
 
-    pub fn router(&self) -> Router {
-        Router::new()
-            .route("/_control", post(super::request))
-            .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
-            .with_state(self.clone())
-    }
-    pub fn metrics_router(&self) -> Router {
+    pub(crate) fn metrics_router(&self) -> Router {
         Router::new()
             .route("/_metrics", get(metrics))
             .with_state(self.clone())
     }
-    pub fn is_leader(&self) -> bool {
+    pub(crate) fn is_leader(&self) -> bool {
         self.maintenance.load(Ordering::Acquire)
     }
 
-    pub async fn reconcile(self, mut stop: watch::Receiver<bool>) {
+    pub(crate) async fn reconcile(self, mut stop: watch::Receiver<bool>) {
         let mut interval = time::interval(Duration::from_millis(100));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         while !*stop.borrow() {
@@ -717,7 +711,7 @@ impl Control {
         Ok(())
     }
 
-    pub async fn checkpoint_barrier(&self) -> Result<()> {
+    pub(crate) async fn checkpoint_barrier(&self) -> Result<()> {
         self.write(Command::CheckpointBarrier {
             now: 0,
             compact: true,
@@ -726,7 +720,7 @@ impl Control {
         Ok(())
     }
 
-    pub async fn pending_manifest_streams(&self) -> Result<Vec<String>> {
+    pub(crate) async fn pending_manifest_streams(&self) -> Result<Vec<String>> {
         for attempt in 0..=MAX_PG_RETRIES {
             let mut conn = self.pool.get().await?;
             let reused = conn.is_reused();
@@ -750,7 +744,7 @@ impl Control {
         }
         unreachable!("retry loop returns")
     }
-    pub async fn pending_manifest(&self, stream: &str) -> Result<Option<Arc<Manifest>>> {
+    pub(crate) async fn pending_manifest(&self, stream: &str) -> Result<Option<Arc<Manifest>>> {
         self.read(ReadScope::Manifest(stream), |c, _| {
             c.pending_manifest(stream).cloned()
         })
@@ -783,7 +777,7 @@ pub(super) async fn query_database_time(tx: &Transaction<'_>, stmt: &Statement) 
     Ok(u64::try_from(row.get::<_, i64>(0))?.max(floor).max(global))
 }
 
-async fn metrics(State(control): State<Control>) -> Response {
+async fn metrics(State(control): State<PgControl>) -> Response {
     let read = control.read(ReadScope::Metrics, |catalog, now| {
         let demand = catalog.demand(now);
         let mut body = format!(
