@@ -8,13 +8,19 @@ Use the ingest bearer token for public writes and the admin bearer token for con
 
 | Method and path | Purpose |
 | --- | --- |
+| `GET /v1/overview` | Read cluster version, restore/storage flags, metadata backend status (PostgreSQL or Native Raft), worker demand, warm pool capacity, and all stream statuses. |
+| `GET /v1/streams` | List all configured streams and their current status snapshots. |
+| `GET /v1/pipelines/{id}` | Read the active pipeline configuration and revision for a stream. |
+| `POST /v1/pipelines/{id}/validate` | Validate a SQL or DQL pipeline configuration (shape, sinks, Arrow schemas, DataFusion plan) without mutating state; returns `compiled_sql` when compute is enabled. |
 | `PUT /v1/pipelines/{id}` | Create or update a pipeline and its same-named stream. Set `shards` to 1–1024 when creating the pipeline. Pending inputs retain their original compute and delivery settings. |
 | `POST /v1/streams/{id}/ingest` | Submit a batch. Supply `X-Partition-Key` for stable routing and `X-Idempotency-Key` for retries. |
 | `GET /v1/streams/{id}/status` | Read the high watermark, independent raw and compute cursors, lag, job and window state, failures, and latest checkpoint. |
 | `POST /v1/pipelines/{id}/rescale` | Submit a new `parallelism`. Read `compute_parallelism` to see the effective compute parallelism after in-flight leases finish. |
 | `POST /v1/streams/{id}/watermark` | Advance the stream's explicit event-time frontier with `{"event_time_ms":1000}`. |
 | `POST /v1/streams/{id}/compute-failures/{shard}/{failure_id}` | Retry a failed batch or window with a compatible configuration, or quarantine it. |
+| `GET /v1/streams/{id}/quarantine` | List all quarantined compute inputs for a stream. |
 | `GET /v1/streams/{id}/quarantine/{failure_id}` | Inspect the preserved input references and failure metadata. |
+| `DELETE /v1/streams/{id}/quarantine/{failure_id}` | Delete a quarantined input and release GC pinning on its unreferenced objects. |
 | `POST /v1/streams/{id}/delivery-failures/{lane}/{shard}/{failure_id}/reroute` | Redirect supported pending deliveries. |
 | `POST /v1/streams/{id}/restore` | In restore mode, import a final suspension manifest using its `epoch` and `sha256` byte array. |
 

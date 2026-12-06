@@ -1,7 +1,15 @@
+FROM node:24-slim AS console-build
+WORKDIR /src/console
+COPY console/package.json console/package-lock.json ./
+RUN npm ci
+COPY console/ ./
+RUN npm run build
+
 FROM rust:1.97.1-slim-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
+COPY --from=console-build /src/console/dist /src/console/dist
 RUN cargo +1.97.1 build --release --locked --bin rustflux
 
 FROM debian:trixie-slim

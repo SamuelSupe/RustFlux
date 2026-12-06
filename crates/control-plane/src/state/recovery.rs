@@ -5,6 +5,11 @@ impl Catalog {
         self.streams.get(stream)?.isolated.get(&failure_id)
     }
 
+    pub(crate) fn isolations(&self, stream: &str) -> Option<Vec<Isolation>> {
+        let stream = self.streams.get(stream)?;
+        Some(stream.isolated.values().cloned().collect())
+    }
+
     pub(super) fn delete_isolation(&mut self, name: &str, failure_id: u64) -> Outcome<()> {
         let stream = self.streams.get_mut(name).ok_or(Problem::NotFound)?;
         let removed = stream

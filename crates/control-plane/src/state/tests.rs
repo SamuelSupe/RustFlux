@@ -2022,3 +2022,232 @@ fn bench_catalog_can_claim_and_commit() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn prop_i5_validate_shape_detailed_equals_validate_shape_2000_trials() {
+    fn next(s: &mut u64) -> u64 {
+        *s ^= *s << 13;
+        *s ^= *s >> 7;
+        *s ^= *s << 17;
+        *s
+    }
+    fn rand_sink(s: &mut u64, allow_stream: bool) -> Sink {
+        let kind = next(s) % if allow_stream { 5 } else { 4 };
+        match kind {
+            0 => Sink::Object {
+                prefix: ["", "raw", "bad..prefix", "/abs", "a/b"][(next(s) % 5) as usize].into(),
+            },
+            1 => Sink::Http {
+                url: [
+                    "",
+                    "http://ok.example/in",
+                    "https://ok.example/in",
+                    "ftp://bad",
+                    "https://ok.example/in\n",
+                ][(next(s) % 5) as usize]
+                    .into(),
+            },
+            2 => Sink::Inbox {
+                name: ["", "results", "..", "a/b", "valid_box"][(next(s) % 5) as usize].into(),
+            },
+            3 => Sink::Object {
+                prefix: "valid/prefix".into(),
+            },
+            _ => Sink::Stream {
+                stream: ["", "dst", "..", "bad/name"][(next(s) % 4) as usize].into(),
+                input: ["", "aux", "input", "BadUpper", "ok_in"][(next(s) % 5) as usize].into(),
+            },
+        }
+    }
+
+    let mut s = 0xfeed_face_cafe_beefu64;
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+    for i in 0..2000 {
+        // Alternate between valid-biased single/multi-fault perturbations and fully uniform draws
+        let valid_bias = i % 2 == 0;
+        let shards = if valid_bias {
+            [1, 2, 16, 1024][(next(&mut s) % 4) as usize]
+        } else {
+            [0, 1, 2, 16, 1024, 1025][(next(&mut s) % 6) as usize]
+        };
+        let parallelism = if valid_bias && !next(&mut s).is_multiple_of(5) {
+            1 + (next(&mut s) as u16 % shards.max(1))
+        } else {
+            [0, 1, 2, 16, 32, 1025][(next(&mut s) % 6) as usize]
+        };
+        let idle_suspend_ms = match next(&mut s) % 4 {
+            0 => None,
+            1 if !valid_bias => Some(0),
+            2 => Some(1_000),
+            _ => Some(60_000),
+        };
+        let window_ms = match next(&mut s) % 5 {
+            0 => None,
+            1 if !valid_bias => Some(50),
+            2 => Some(100),
+            3 => Some(60_000),
+            _ if !valid_bias => Some(86_400_001),
+            _ => Some(300_000),
+        };
+        let raw = if next(&mut s).is_multiple_of(3) {
+            None
+        } else if valid_bias && !next(&mut s).is_multiple_of(4) {
+            Some(Sink::Object {
+                prefix: "raw/ok".into(),
+            })
+        } else {
+            Some(rand_sink(&mut s, true))
+        };
+        let compute = if next(&mut s).is_multiple_of(3) && raw.is_some() {
+            None
+        } else if valid_bias && !next(&mut s).is_multiple_of(4) {
+            let stages = if next(&mut s).is_multiple_of(2) {
+                vec![SqlStage {
+                    name: "ok_stage".into(),
+                    sql: "SELECT * FROM input".into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            let incremental = if window_ms.is_some() && next(&mut s).is_multiple_of(2) {
+                Some(Incremental {
+                    partial_sql: "SELECT count(*) FROM input".into(),
+                    merge_sql: "SELECT sum(c) FROM input".into(),
+                })
+            } else {
+                None
+            };
+            Some(Compute {
+                sink: Sink::Inbox {
+                    name: "results".into(),
+                },
+                sql: "SELECT * FROM input".into(),
+                schema: serde_json::Value::Null,
+                window_ms,
+                event_time: window_ms.is_some() && next(&mut s).is_multiple_of(2),
+                global_window: window_ms.is_some() && next(&mut s).is_multiple_of(2),
+                stages,
+                inputs: Default::default(),
+                incremental,
+            })
+        } else {
+            let stages = if next(&mut s).is_multiple_of(4) {
+                vec![SqlStage {
+                    name: ["", "ok_stage", "BadStage", "input"][(next(&mut s) % 4) as usize].into(),
+                    sql: ["", "SELECT * FROM input"][(next(&mut s) % 2) as usize].into(),
+                }]
+            } else {
+                Vec::new()
+            };
+            let incremental = if next(&mut s).is_multiple_of(4) {
+                Some(Incremental {
+                    partial_sql: ["", "SELECT count(*) FROM input"][(next(&mut s) % 2) as usize]
+                        .into(),
+                    merge_sql: ["", "SELECT sum(c) FROM input"][(next(&mut s) % 2) as usize].into(),
+                })
+            } else {
+                None
+            };
+            let allow_stream = next(&mut s).is_multiple_of(5);
+            Some(Compute {
+                sink: rand_sink(&mut s, allow_stream),
+                sql: ["", "SELECT * FROM input"][(next(&mut s) % 2) as usize].into(),
+                schema: serde_json::Value::Null,
+                window_ms,
+                event_time: next(&mut s).is_multiple_of(2),
+                global_window: next(&mut s).is_multiple_of(2),
+                stages,
+                inputs: Default::default(),
+                incremental,
+            })
+        };
+        let pipe = Pipeline {
+            shards,
+            parallelism,
+            autoscale: next(&mut s).is_multiple_of(2),
+            idle_suspend_ms,
+            max_backlog_bytes: if valid_bias && !next(&mut s).is_multiple_of(6) {
+                1024 * 1024
+            } else {
+                [0, 1024, 20 * 1024 * 1024 * 1024][(next(&mut s) % 3) as usize]
+            },
+            window_budget: if valid_bias && !next(&mut s).is_multiple_of(6) {
+                WindowBudget::default()
+            } else {
+                WindowBudget {
+                    max_open_windows: [0, 1, 1024][(next(&mut s) % 3) as usize],
+                    max_input_bytes: [0, 1024, 256 * 1024 * 1024][(next(&mut s) % 3) as usize],
+                }
+            },
+            max_state_bytes: if valid_bias && !next(&mut s).is_multiple_of(6) {
+                16 * 1024 * 1024
+            } else {
+                [0, 1024, 16 * 1024 * 1024, 64 * 1024 * 1024 + 1][(next(&mut s) % 4) as usize]
+            },
+            raw,
+            compute,
+        };
+        let detailed = pipe.validate_shape_detailed();
+        let legacy = pipe.validate_shape();
+        assert_eq!(detailed.is_ok(), legacy.is_ok());
+        if detailed.is_ok() {
+            ok_count += 1;
+        } else {
+            err_count += 1;
+        }
+    }
+    assert!(
+        ok_count > 300 && err_count > 500,
+        "degenerate distribution: ok={ok_count} err={err_count}"
+    );
+}
+
+#[test]
+fn prop_catalog_all_statuses_matches_single_and_fused_window_usage() {
+    let mut catalog = Catalog::default();
+    let names = ["zeta", "alpha", "mid-1", "frontend.js", "beta_2"];
+    for (idx, name) in names.iter().enumerate() {
+        let pipe = Pipeline {
+            shards: ((idx + 1) * 4) as u16,
+            parallelism: 2,
+            autoscale: false,
+            idle_suspend_ms: None,
+            max_backlog_bytes: 10 * 1024 * 1024,
+            window_budget: WindowBudget::default(),
+            max_state_bytes: default_state_bytes(),
+            raw: Some(Sink::Object {
+                prefix: "raw".into(),
+            }),
+            compute: Some(Compute {
+                sink: Sink::Object {
+                    prefix: "agg".into(),
+                },
+                sql: "SELECT * FROM input".into(),
+                schema: serde_json::Value::Null,
+                window_ms: Some(60_000),
+                event_time: true,
+                global_window: false,
+                stages: Vec::new(),
+                inputs: Default::default(),
+                incremental: None,
+            }),
+        };
+        catalog
+            .configure((*name).into(), pipe, Some(1), 100, true)
+            .unwrap();
+    }
+    let all = catalog.all_statuses(500);
+    assert_eq!(all.len(), names.len());
+    // Strictly sorted by stream_id and identical to per-stream status()
+    for w in all.windows(2) {
+        assert!(w[0].stream_id < w[1].stream_id);
+    }
+    for st in &all {
+        let single = catalog.status(&st.stream_id, 500).unwrap();
+        assert_eq!(
+            serde_json::to_value(st).unwrap(),
+            serde_json::to_value(&single).unwrap()
+        );
+    }
+}

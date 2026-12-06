@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use anyhow::{Context, Result, ensure};
 use arrow_schema::{Schema, SchemaRef};
@@ -154,6 +154,140 @@ async fn plan_in(
     Ok(ctx.sql_with_options(query, options).await?)
 }
 
+const MAX_VALIDATE_POOL: usize = 16;
+const MAX_VALIDATE_CACHE: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ValidateKey {
+    windowed: bool,
+    sql: String,
+    dql: Option<(String, String)>,
+    stages: Vec<(String, String)>,
+    incremental: Option<(String, String)>,
+    schema_json: String,
+    inputs_json: Vec<(String, String)>,
+}
+
+impl ValidateKey {
+    fn from_compute(config: &Compute, dql: Option<(&str, &str)>) -> Option<Self> {
+        let schema_json = serde_json::to_string(&config.schema).ok()?;
+        let mut inputs_json = Vec::with_capacity(config.inputs.len());
+        for (name, schema) in &config.inputs {
+            inputs_json.push((name.clone(), serde_json::to_string(schema).ok()?));
+        }
+        Some(Self {
+            windowed: config.window_ms.is_some(),
+            sql: config.sql.clone(),
+            dql: dql.map(|(s, q)| (s.to_owned(), q.to_owned())),
+            stages: config
+                .stages
+                .iter()
+                .map(|s| (s.name.clone(), s.sql.clone()))
+                .collect(),
+            incremental: config
+                .incremental
+                .as_ref()
+                .map(|i| (i.partial_sql.clone(), i.merge_sql.clone())),
+            schema_json,
+            inputs_json,
+        })
+    }
+}
+
+fn validate_cache() -> &'static RwLock<HashMap<ValidateKey, String>> {
+    static CACHE: OnceLock<RwLock<HashMap<ValidateKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn validate_pool() -> &'static Mutex<Vec<SessionContext>> {
+    static POOL: OnceLock<Mutex<Vec<SessionContext>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn checkout_validate_session(runtime: Arc<RuntimeEnv>) -> SessionContext {
+    validate_pool()
+        .lock()
+        .ok()
+        .and_then(|mut pool| pool.pop())
+        .unwrap_or_else(|| session(runtime))
+}
+
+fn checkin_validate_session(ctx: SessionContext) {
+    if let Ok(mut pool) = validate_pool().lock()
+        && pool.len() < MAX_VALIDATE_POOL
+    {
+        pool.push(ctx);
+    }
+}
+
+async fn plan_and_clean(
+    ctx: &SessionContext,
+    inputs: Inputs,
+    stages: &[SqlStage],
+    query: &str,
+) -> (Result<DataFrame>, bool) {
+    let mut registered = Vec::with_capacity(inputs.0.len() + stages.len());
+    for (name, (schema, batches)) in inputs.0 {
+        let mem = match MemTable::try_new(schema, vec![batches]) {
+            Ok(mem) => Arc::new(mem),
+            Err(err) => {
+                let clean = deregister_all(ctx, &registered);
+                return (Err(err.into()), clean);
+            }
+        };
+        if let Err(err) = ctx.register_table(name.as_str(), mem) {
+            let clean = deregister_all(ctx, &registered);
+            return (Err(err.into()), clean);
+        }
+        registered.push(name);
+    }
+    let options = SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false);
+    for stage in stages {
+        if !table_name(&stage.name) || ctx.table_exist(stage.name.as_str()).unwrap_or(true) {
+            let clean = deregister_all(ctx, &registered);
+            return (
+                Err(anyhow::anyhow!(
+                    "invalid or duplicate stage name {}",
+                    stage.name
+                )),
+                clean,
+            );
+        }
+        let view = match ctx
+            .sql_with_options(&stage.sql, options)
+            .await
+            .with_context(|| format!("invalid stage {}", stage.name))
+        {
+            Ok(view) => view,
+            Err(err) => {
+                let clean = deregister_all(ctx, &registered);
+                return (Err(err), clean);
+            }
+        };
+        if let Err(err) = ctx.register_table(stage.name.as_str(), view.into_view()) {
+            let clean = deregister_all(ctx, &registered);
+            return (Err(err.into()), clean);
+        }
+        registered.push(stage.name.clone());
+    }
+    let result = ctx
+        .sql_with_options(query, options)
+        .await
+        .map_err(Into::into);
+    let clean = deregister_all(ctx, &registered);
+    (result, clean)
+}
+
+fn deregister_all(ctx: &SessionContext, names: &[String]) -> bool {
+    names
+        .iter()
+        .rev()
+        .all(|name| ctx.deregister_table(name.as_str()).is_ok())
+}
+
 pub async fn validate(
     runtime: Arc<RuntimeEnv>,
     config: &mut Compute,
@@ -171,42 +305,70 @@ pub async fn validate(
         config.incremental.is_none() || config.inputs.is_empty(),
         "incremental aggregation requires a single input"
     );
+    // Validation is a pure function of schema, inputs, stages, incremental, windowing, sql, and dql.
+    let cache_key = ValidateKey::from_compute(config, dql);
+    if let Some(key) = &cache_key
+        && let Ok(guard) = validate_cache().read()
+        && let Some(compiled) = guard.get(key)
+    {
+        config.sql = compiled.clone();
+        return Ok(());
+    }
     let inputs = Inputs::new(config)?;
     if let Some((stream, query)) = dql {
         config.sql = crate::dql::compile(stream, query, inputs.schema(None)?.as_ref())
             .context("compute.dql")?;
     }
-    if let Some(incremental) = &config.incremental {
-        let partial = plan(
-            runtime.clone(),
-            inputs,
-            &config.stages,
-            &incremental.partial_sql,
-        )
-        .await?;
-        let schema = state_schema(&partial);
-        let merged = plan(
-            runtime.clone(),
-            Inputs::single(schema.clone(), Vec::new()),
-            &[],
-            &incremental.merge_sql,
-        )
-        .await?;
-        ensure!(
-            state_schema(&merged) == schema,
-            "partial_sql and merge_sql must produce the same field names and types"
-        );
-        plan(
-            runtime,
-            Inputs::single(schema, Vec::new()),
-            &[],
-            &config.sql,
-        )
-        .await?;
-    } else {
-        plan(runtime, inputs, &config.stages, &config.sql).await?;
+    let ctx = checkout_validate_session(runtime);
+    let mut clean = true;
+    let outcome = async {
+        if let Some(incremental) = &config.incremental {
+            let (partial, ok) =
+                plan_and_clean(&ctx, inputs, &config.stages, &incremental.partial_sql).await;
+            clean &= ok;
+            let schema = state_schema(&partial?);
+            let (merged, ok) = plan_and_clean(
+                &ctx,
+                Inputs::single(schema.clone(), Vec::new()),
+                &[],
+                &incremental.merge_sql,
+            )
+            .await;
+            clean &= ok;
+            ensure!(
+                state_schema(&merged?) == schema,
+                "partial_sql and merge_sql must produce the same field names and types"
+            );
+            let (final_plan, ok) =
+                plan_and_clean(&ctx, Inputs::single(schema, Vec::new()), &[], &config.sql).await;
+            clean &= ok;
+            final_plan?;
+        } else {
+            let (res, ok) = plan_and_clean(&ctx, inputs, &config.stages, &config.sql).await;
+            clean &= ok;
+            res?;
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    if clean
+        && ctx
+            .catalog("datafusion")
+            .and_then(|c| c.schema("public"))
+            .is_some_and(|s| s.table_names().is_empty())
+    {
+        checkin_validate_session(ctx);
+    }
+    if outcome.is_ok()
+        && let Some(key) = cache_key
+        && let Ok(mut guard) = validate_cache().write()
+    {
+        if guard.len() >= MAX_VALIDATE_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, config.sql.clone());
+    }
+    outcome
 }
 
 fn state_schema(frame: &DataFrame) -> SchemaRef {
@@ -609,7 +771,7 @@ mod tests {
             "schema": {"fields": [
                 {"name": "key", "data_type": "Utf8", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}},
                 {"name": "v", "data_type": "Int64", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}}
-            ]},
+            ], "metadata": {}},
             "sink": {"type": "object", "prefix": "out"}
         }))?;
         let rt = runtime()?;
@@ -700,7 +862,7 @@ mod tests {
             "schema": {"fields": [
                 {"name": "key", "data_type": "Utf8", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}},
                 {"name": "v", "data_type": "Int64", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}}
-            ]},
+            ], "metadata": {}},
             "sink": {"type": "object", "prefix": "out"}
         }))?;
         let rt = runtime()?;
@@ -733,6 +895,249 @@ mod tests {
             elapsed,
             (rounds * 32) as f64 / elapsed.as_secs_f64(),
             total_bytes
+        );
+        Ok(())
+    }
+
+    async fn validate_fresh(
+        runtime: Arc<RuntimeEnv>,
+        config: &mut Compute,
+        dql: Option<(&str, &str)>,
+    ) -> Result<()> {
+        ensure!(
+            config.stages.len() <= 16 && config.inputs.len() <= 8,
+            "at most 16 stages and 8 additional inputs are supported"
+        );
+        ensure!(
+            config.window_ms.is_some() || config.incremental.is_none() && config.inputs.is_empty(),
+            "incremental aggregation and named inputs require a window"
+        );
+        ensure!(
+            config.incremental.is_none() || config.inputs.is_empty(),
+            "incremental aggregation requires a single input"
+        );
+        let inputs = Inputs::new(config)?;
+        if let Some((stream, query)) = dql {
+            config.sql = crate::dql::compile(stream, query, inputs.schema(None)?.as_ref())
+                .context("compute.dql")?;
+        }
+        if let Some(incremental) = &config.incremental {
+            let partial = plan(
+                runtime.clone(),
+                inputs,
+                &config.stages,
+                &incremental.partial_sql,
+            )
+            .await?;
+            let schema = state_schema(&partial);
+            let merged = plan(
+                runtime.clone(),
+                Inputs::single(schema.clone(), Vec::new()),
+                &[],
+                &incremental.merge_sql,
+            )
+            .await?;
+            ensure!(
+                state_schema(&merged) == schema,
+                "partial_sql and merge_sql must produce the same field names and types"
+            );
+            plan(
+                runtime,
+                Inputs::single(schema, Vec::new()),
+                &[],
+                &config.sql,
+            )
+            .await?;
+        } else {
+            plan(runtime, inputs, &config.stages, &config.sql).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn prop_i11_pooled_validate_matches_fresh_session_zero_leakage() -> Result<()> {
+        let rt = runtime()?;
+        let base_schema = serde_json::json!({
+            "fields": [
+                {"name": "service", "data_type": "Utf8", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}},
+                {"name": "v", "data_type": "Int64", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}}
+            ],
+            "metadata": {}
+        });
+        let cases: Vec<(serde_json::Value, Option<(&str, &str)>)> = vec![
+            // Valid staged SQL
+            (
+                serde_json::json!({
+                    "sink": {"type": "object", "prefix": "o"},
+                    "schema": base_schema,
+                    "stages": [{"name": "s_leak_check", "sql": "SELECT service, v FROM input WHERE v > 0"}],
+                    "sql": "SELECT service, SUM(v) AS total FROM s_leak_check GROUP BY service"
+                }),
+                None,
+            ),
+            // Must NOT see `s_leak_check` from prior call!
+            (
+                serde_json::json!({
+                    "sink": {"type": "object", "prefix": "o"},
+                    "schema": base_schema,
+                    "sql": "SELECT * FROM s_leak_check"
+                }),
+                None,
+            ),
+            // Valid incremental window
+            (
+                serde_json::json!({
+                    "sink": {"type": "object", "prefix": "o"},
+                    "schema": base_schema,
+                    "window_ms": 60000,
+                    "stages": [{"name": "pos", "sql": "SELECT service, v FROM input WHERE v >= 0"}],
+                    "incremental": {
+                        "partial_sql": "SELECT service, SUM(v) AS total FROM pos GROUP BY service",
+                        "merge_sql": "SELECT service, SUM(total) AS total FROM input GROUP BY service"
+                    },
+                    "sql": "SELECT service, total FROM input"
+                }),
+                None,
+            ),
+            // Mismatched incremental merge schema -> error
+            (
+                serde_json::json!({
+                    "sink": {"type": "object", "prefix": "o"},
+                    "schema": base_schema,
+                    "window_ms": 60000,
+                    "incremental": {
+                        "partial_sql": "SELECT service, SUM(v) AS total FROM input GROUP BY service",
+                        "merge_sql": "SELECT service, COUNT(*) AS other_name FROM input GROUP BY service"
+                    },
+                    "sql": "SELECT service, total FROM input"
+                }),
+                None,
+            ),
+            // DDL injection attempt -> error
+            (
+                serde_json::json!({
+                    "sink": {"type": "object", "prefix": "o"},
+                    "schema": base_schema,
+                    "sql": "CREATE TABLE leaked AS SELECT 1"
+                }),
+                None,
+            ),
+            // Valid DQL with backticked hyphenated stream name
+            (
+                serde_json::json!({
+                    "sink": {"type": "object", "prefix": "o"},
+                    "schema": base_schema,
+                    "sql": ""
+                }),
+                Some((
+                    "access-logs",
+                    "L::`access-logs`:(count(*) AS n) {v > 0} BY service",
+                )),
+            ),
+            // Multi-input windowed join
+            (
+                serde_json::json!({
+                    "sink": {"type": "object", "prefix": "o"},
+                    "schema": base_schema,
+                    "window_ms": 10000,
+                    "inputs": {"aux_labels": base_schema},
+                    "sql": "SELECT a.service, b.v FROM input a JOIN aux_labels b ON a.service = b.service"
+                }),
+                None,
+            ),
+            // Must NOT see `aux_labels` from prior call!
+            (
+                serde_json::json!({
+                    "sink": {"type": "object", "prefix": "o"},
+                    "schema": base_schema,
+                    "sql": "SELECT * FROM aux_labels"
+                }),
+                None,
+            ),
+        ];
+
+        let mut seed = 0x517cc1b727220a95u64;
+        for step in 0..80 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let idx = if step < cases.len() {
+                step
+            } else {
+                (seed as usize) % cases.len()
+            };
+            let (raw, dql) = &cases[idx];
+            let mut c_pooled: Compute = serde_json::from_value(raw.clone())?;
+            let mut c_fresh: Compute = serde_json::from_value(raw.clone())?;
+            let r_pooled = validate(rt.clone(), &mut c_pooled, *dql).await;
+            let r_fresh = validate_fresh(rt.clone(), &mut c_fresh, *dql).await;
+            assert_eq!(
+                r_pooled.is_ok(),
+                r_fresh.is_ok(),
+                "pooled vs fresh mismatch at step {step} case {idx}: pooled={r_pooled:?} fresh={r_fresh:?}"
+            );
+            assert_eq!(c_pooled.sql, c_fresh.sql);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn bench_validate_fresh_session_vs_pooled() -> Result<()> {
+        let rt = runtime()?;
+        let base: Compute = serde_json::from_value(serde_json::json!({
+            "sql": "SELECT key, total FROM input ORDER BY key",
+            "window_ms": 60000,
+            "stages": [{"name": "filtered", "sql": "SELECT key, v FROM input WHERE v > 0"}],
+            "incremental": {
+                "partial_sql": "SELECT key, SUM(v) AS total FROM filtered GROUP BY key",
+                "merge_sql": "SELECT key, SUM(total) AS total FROM input GROUP BY key"
+            },
+            "schema": {"fields": [
+                {"name": "key", "data_type": "Utf8", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}},
+                {"name": "v", "data_type": "Int64", "nullable": false, "dict_id": 0, "dict_is_ordered": false, "metadata": {}}
+            ], "metadata": {}},
+            "sink": {"type": "object", "prefix": "out"}
+        }))?;
+        // Warm up pool with 1 call
+        let mut warm = base.clone();
+        validate(rt.clone(), &mut warm, None).await?;
+
+        let iters = 100usize;
+        let t_fresh = std::time::Instant::now();
+        for _ in 0..iters {
+            let mut cfg = base.clone();
+            validate_fresh(rt.clone(), &mut cfg, None).await?;
+        }
+        let dt_fresh = t_fresh.elapsed();
+
+        // Cold pooled (unique SQL per call, bypasses plan cache)
+        let t_cold = std::time::Instant::now();
+        for i in 0..iters {
+            let mut cfg = base.clone();
+            cfg.sql = format!("SELECT key, total + {i} AS total FROM input ORDER BY key");
+            validate(rt.clone(), &mut cfg, None).await?;
+        }
+        let dt_cold = t_cold.elapsed();
+
+        // Warm structural cache (Validate -> Deploy / non-SQL edits / repeated checks)
+        let mut warm_cfg = base.clone();
+        validate(rt.clone(), &mut warm_cfg, None).await?;
+        let warm_iters = 5_000usize;
+        let t_cached = std::time::Instant::now();
+        for _ in 0..warm_iters {
+            let mut cfg = base.clone();
+            validate(rt.clone(), &mut cfg, None).await?;
+        }
+        let dt_cached = t_cached.elapsed();
+
+        let fresh_us = dt_fresh.as_secs_f64() * 1e6 / iters as f64;
+        let cold_us = dt_cold.as_secs_f64() * 1e6 / iters as f64;
+        let cached_us = dt_cached.as_secs_f64() * 1e6 / warm_iters as f64;
+        eprintln!(
+            "BENCH compute_validate_incremental: fresh={fresh_us:.1} us/op, cold_pooled={cold_us:.1} us/op ({:.1}x), cached_plan={cached_us:.2} us/op ({:.1}x)",
+            fresh_us / cold_us,
+            fresh_us / cached_us,
         );
         Ok(())
     }

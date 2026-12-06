@@ -31,6 +31,7 @@ flowchart LR
 | Independent delivery | Raw and compute lanes advance their own cursors. Both can write to S3, HTTP, or the built-in persistent Inbox. Raw delivery can also relay to another stream. |
 | Streaming compute | Per-batch SQL and [real-time DQL](docs/reference.md#real-time-dql), processing-time and explicit-watermark tumbling windows, incremental aggregation, named inputs, and bounded joins across shards. |
 | Recovery and scaling | Renewable leases, retry or quarantine for SQL failures, rerouting of supported pending deliveries, and worker scale-to-zero with KEDA. |
+| Management console | Built-in bilingual (EN / 中文) web UI at `/console` (in `all` mode or via the dedicated `rustflux console` role) for pipeline editing, SQL/DQL validation, monitoring, recovery, rerouting, and manifest restore. |
 
 A `202 Accepted` requires the WAL write and a durable metadata commit. Retry uncertain requests with the original `X-Idempotency-Key`. Within the one-hour receipt window, the same request returns the original receipt and changed data returns `409 Conflict`. External HTTP receivers need persistent deduplication for single-visible delivery.
 
@@ -92,5 +93,13 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
+
+To bundle the web management console into the binary before running `cargo build` or `cargo run`:
+
+```sh
+(cd console && npm ci && npm run build)
+```
+
+In `all` mode, open `http://127.0.0.1:8080/console` and sign in with `RUSTFLUX_ADMIN_TOKEN`. For split deployments, run `rustflux console` (or deploy [deploy/console.yaml](deploy/console.yaml)).
 
 The PostgreSQL and object-storage integration tests use an isolated database and bucket prefix per test. See the [integration test setup](docs/operations.md#integration-tests) for environment variables and required privileges.

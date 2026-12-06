@@ -4,7 +4,7 @@
 
 ## Production topology
 
-Run `control`, `ingest`, `raw`, and `compute` separately for a multi-process deployment. For local development, `all` runs all four together. With the PostgreSQL backend, each installation uses a dedicated UTF-8 database and S3 namespace. Data-plane apps use `RUSTFLUX_CONTROL_URLS` to reach one or more control endpoints. Only control apps need the PostgreSQL credentials.
+Run `control`, `ingest`, `raw`, and `compute` separately for a multi-process deployment, and optionally run `console` (see [deploy/console.yaml](../deploy/console.yaml)) on a private network for the web management UI. For local development, `all` runs all four together and mounts the built-in console at `/console` by default (set `RUSTFLUX_CONSOLE=0` to disable on `all`, or `RUSTFLUX_CONSOLE=1` to opt in on `ingest`). The `console` role requires only `RUSTFLUX_CONTROL_URLS`, `RUSTFLUX_INTERNAL_TOKEN`, and `RUSTFLUX_ADMIN_TOKEN` (S3 settings are optional unless running manifest restores from the console), and does not expose ingest or internal control routes. To point a single console UI at a different origin, set `RUSTFLUX_CONSOLE_CORS_ORIGIN` on the target instance to a comma-separated allowlist of origins. With the PostgreSQL backend, each installation uses a dedicated UTF-8 database and S3 namespace. Data-plane apps use `RUSTFLUX_CONTROL_URLS` to reach one or more control endpoints. Only control apps need the PostgreSQL credentials.
 
 | Component | Deployment requirements |
 | --- | --- |

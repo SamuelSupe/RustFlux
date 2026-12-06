@@ -367,6 +367,8 @@ pub(super) struct ConsensusHandle {
     pub msg_tx: mpsc::Sender<ConsensusMsg>,
     pub applied: Arc<RwLock<AppliedState>>,
     pub view: Arc<RwLock<LeaderView>>,
+    pub node_id: NodeId,
+    pub peer_count: usize,
     pub self_url: String,
     pub transport: PeerTransport,
     clock_origin: Instant,
@@ -405,7 +407,8 @@ pub(super) async fn start(config: NativeConfig) -> Result<ConsensusHandle> {
         .context("local node ID is absent from RUSTFLUX_META_PEERS")?;
     let cluster_id = derive_cluster_id(&config.peers);
     let transport = PeerTransport::new(config.internal_token.clone())?;
-    let is_single_node = config.peers.len() == 1;
+    let peer_count = config.peers.len();
+    let is_single_node = peer_count == 1;
 
     let data_dir = config.data_dir.clone();
     let node_id = config.node_id;
@@ -555,6 +558,8 @@ pub(super) async fn start(config: NativeConfig) -> Result<ConsensusHandle> {
         msg_tx,
         applied,
         view,
+        node_id,
+        peer_count,
         self_url,
         transport,
         clock_origin,

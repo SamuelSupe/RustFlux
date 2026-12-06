@@ -594,9 +594,35 @@ impl PgControl {
     pub(crate) async fn request(&self, request: Request) -> Result<ResponseBody> {
         match request {
             Request::Write(cmd) => Ok(ResponseBody::Write(self.write(cmd).await?)),
+            Request::Overview => {
+                self.read(ReadScope::Metrics, |c, now| {
+                    ResponseBody::Overview(crate::SharedOverview(std::sync::Arc::new(
+                        ClusterOverview {
+                            backend: MetadataBackend::Postgres,
+                            clock_ms: now,
+                            demand: c.demand(now),
+                            streams: c.all_statuses(now),
+                            native: None,
+                        },
+                    )))
+                })
+                .await
+            }
+            Request::Pipeline(name) => {
+                self.read(ReadScope::Pipeline(&name), |c, _| {
+                    ResponseBody::Pipeline(Box::new(c.pipeline(&name).cloned()))
+                })
+                .await
+            }
             Request::Status(name) => {
                 self.read(ReadScope::Stream(&name), |c, now| {
                     ResponseBody::Status(Box::new(c.status(&name, now)))
+                })
+                .await
+            }
+            Request::Isolations(stream) => {
+                self.read(ReadScope::Isolations(&stream), |c, _| {
+                    ResponseBody::Isolations(c.isolations(&stream))
                 })
                 .await
             }

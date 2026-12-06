@@ -89,12 +89,17 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS rustflux_stream_operations_idx
 
 | 接口 | 契约 |
 | --- | --- |
+| `GET /v1/overview` | 返回版本、恢复模式状态、元数据后端（PG 或 Native 共识信息）、双路及 Warm Pool 槽位需求与全部 Stream 状态。 |
+| `GET /v1/streams` | 列出集群内全部 Stream 的实时状态摘要。 |
+| `GET /v1/pipelines/{id}` | 读取指定 Stream 当前生效的 Pipeline 配置与修订号。 |
+| `POST /v1/pipelines/{id}/validate` | 无副作用校验 Pipeline 结构、Sink 安全规则、Arrow Schema 与 SQL / DQL 编译（返回生成的 `compiled_sql`）。 |
 | `PUT /v1/pipelines/{id}` | 以同名 Stream 为入口。虚拟分片数为 1–1024，创建后固定。可独立关闭一个通路。配置更新应用于新批次，已接收批次和窗口使用原有配置。 |
 | `POST /v1/streams/{id}/ingest` | 接收 Arrow IPC Stream、NDJSON 或 [Protobuf Batch](proto/ingest.proto)，支持 Zstd、LZ4 Frame 和未压缩请求。压缩前后均限制在 16 MiB，每批最多 100,000 条记录。Arrow 使用外层 `Content-Encoding` 压缩。 |
 | `GET /v1/streams/{id}/status` | 返回已提交序列上界、双路确认游标和积压、投递失败、窗口到期与最近唤醒时间、并行度和最新计算 Manifest 引用。 |
 | `POST /v1/pipelines/{id}/rescale` | 接收 `{"parallelism":2}` 并返回已登记的目标配置。有在途计算时，状态接口会显示 `rescaling`，可用 `compute_parallelism` 查看当前生效值。 |
 | `POST /v1/streams/{id}/compute-failures/{shard}/{failure_id}` | 用管理令牌重试或隔离指定失败项，操作确认后返回 `204`。 |
 | `POST /v1/streams/{id}/delivery-failures/{lane}/{shard}/{failure_id}/reroute` | 用管理令牌改变指定积压的投递目标，返回 `200` 和 `rerouted` 数量。 |
+| `GET /v1/streams/{id}/quarantine` | 用管理令牌列出指定 Stream 的全部隔离计算输入。 |
 | `GET /v1/streams/{id}/quarantine/{failure_id}` | 用管理令牌读取该项的失败原因、隔离时间和保留的 S3 输入引用。 |
 | `POST /v1/streams/{id}/watermark` | 用管理令牌提交 `{"event_time_ms":1000}`，单调推进 Stream 的事件时间前沿。 |
 | `POST /v1/streams/{id}/restore` | 在恢复模式下，从指定的最终休眠清单导入作业。请求携带清单的 `epoch` 和 `sha256`。 |
@@ -225,7 +230,9 @@ Worker 接管时用 PostgreSQL 中最新已确认的游标、WAL 引用和 S3 �
 
 ## 拆分部署与自动伸缩
 
-生产部署分别运行 `control`、`ingest`、`raw` 和 `compute`。只有控制服务和本地整合模式 `all` 读取 `RUSTFLUX_POSTGRES_URL`。其他进程使用 `RUSTFLUX_CONTROL_URLS` 访问控制服务，多个地址以逗号分隔。每个控制副本都可以处理业务请求。定时器、Manifest 发布和垃圾回收通过专用 PG 会话锁选出一个执行者。
+生产部署分别运行 `control`、`ingest`、`raw` 和 `compute`，并可按需独立部署 `console`（参见 [deploy/console.yaml](deploy/console.yaml)）提供仅含管理接口与 Web 控制台的私有运维入口。构建前端产物 `(cd console && npm ci && npm run build)` 后再编译 `rustflux`，二进制会自动内嵌控制台静态资源（也可用 `RUSTFLUX_CONSOLE_DIR` 指定目录）。`all` 模式默认在 `/console` 提供控制台（可通过 `RUSTFLUX_CONSOLE=0` 关闭），`ingest` 默认不挂载（可通过 `RUSTFLUX_CONSOLE=1` 启用）。跨集群远程连接可在目标节点通过 `RUSTFLUX_CONSOLE_CORS_ORIGIN` 配置显式允许的 Origin 列表。
+
+只有控制服务和本地整合模式 `all` 读取 `RUSTFLUX_POSTGRES_URL`。其他进程使用 `RUSTFLUX_CONTROL_URLS` 访问控制服务，多个地址以逗号分隔。每个控制副本都可以处理业务请求。定时器、Manifest 发布和垃圾回收通过专用 PG 会话锁选出一个执行者。
 
 使用 `kubectl apply -k deploy` 部署两个无盘 PostgreSQL 控制副本、两个接入副本和双路 Worker。控制副本的 `/readyz` 检查数据库连接与持久化配置，`/healthz` 返回进程存活状态。将示例镜像 `rustflux:0.3.0` 替换为自行构建的镜像地址或摘要，并在命名空间预置下列 Secret。
 

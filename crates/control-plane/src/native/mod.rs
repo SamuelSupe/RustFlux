@@ -5,7 +5,7 @@ mod transfer;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -27,7 +27,10 @@ use protocol::{
 };
 use transfer::hex_decode_32;
 
-use crate::{Command, GC_BATCH_LIMIT, Manifest, Reply, Request, ResponseBody, now_ms};
+use crate::{
+    ClusterOverview, Command, GC_BATCH_LIMIT, Manifest, MetadataBackend, NativeClusterInfo, Reply,
+    Request, ResponseBody, now_ms,
+};
 
 pub use protocol::DEFAULT_SNAPSHOT_LOGS;
 
@@ -52,9 +55,20 @@ impl NativeOptions {
     }
 }
 
+const OVERVIEW_CACHE_TTL_MS: u64 = 250;
+
+struct CachedOverview {
+    last_applied: u64,
+    snapshot_index: u64,
+    term: u64,
+    cached_at_ms: u64,
+    overview: crate::SharedOverview,
+}
+
 #[derive(Clone)]
 pub(crate) struct NativeControl {
     handle: Arc<ConsensusHandle>,
+    overview_cache: Arc<RwLock<Option<CachedOverview>>>,
 }
 
 impl NativeControl {
@@ -69,6 +83,7 @@ impl NativeControl {
         let handle = consensus::start(cfg).await?;
         Ok(Self {
             handle: Arc::new(handle),
+            overview_cache: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -183,11 +198,69 @@ impl NativeControl {
     pub(crate) async fn request(&self, request: Request) -> Result<ResponseBody> {
         match request {
             Request::Write(cmd) => Ok(ResponseBody::Write(self.propose(cmd).await?)),
+            Request::Overview => {
+                self.read_barrier(false).await?;
+                let view = self.handle.view.read().expect("leader view read").clone();
+                let guard = self.handle.applied.read().expect("applied read");
+                let now = now_ms().max(guard.catalog.pg_clock());
+                if let Some(cached) = self.overview_cache.read().expect("overview cache").as_ref()
+                    && cached.last_applied == guard.last_applied
+                    && cached.snapshot_index == guard.snapshot_index
+                    && cached.term == view.term
+                    && now.saturating_sub(cached.cached_at_ms) < OVERVIEW_CACHE_TTL_MS
+                {
+                    return Ok(ResponseBody::Overview(cached.overview.clone()));
+                }
+                let role = match view.role {
+                    consensus::NodeRole::Leader => "leader",
+                    consensus::NodeRole::Follower => "follower",
+                    consensus::NodeRole::Candidate => "candidate",
+                };
+                let overview = crate::SharedOverview(Arc::new(ClusterOverview {
+                    backend: MetadataBackend::Native,
+                    clock_ms: now,
+                    demand: guard.catalog.demand(now),
+                    streams: guard.catalog.all_statuses(now),
+                    native: Some(NativeClusterInfo {
+                        node_id: self.handle.node_id,
+                        role: role.to_owned(),
+                        term: view.term,
+                        leader_id: view.leader_id,
+                        leader_url: view.leader_url,
+                        peer_count: self.handle.peer_count,
+                        last_applied: guard.last_applied,
+                        snapshot_index: guard.snapshot_index,
+                    }),
+                }));
+                let last_applied = guard.last_applied;
+                let snapshot_index = guard.snapshot_index;
+                drop(guard);
+                *self.overview_cache.write().expect("overview cache write") =
+                    Some(CachedOverview {
+                        last_applied,
+                        snapshot_index,
+                        term: view.term,
+                        cached_at_ms: now,
+                        overview: overview.clone(),
+                    });
+                Ok(ResponseBody::Overview(overview))
+            }
+            Request::Pipeline(name) => {
+                self.read_barrier(false).await?;
+                let guard = self.handle.applied.read().expect("applied read");
+                let pipeline = guard.catalog.pipeline(&name).cloned();
+                Ok(ResponseBody::Pipeline(Box::new(pipeline)))
+            }
             Request::Status(name) => {
                 self.read_barrier(false).await?;
                 let guard = self.handle.applied.read().expect("applied read");
                 let status = guard.catalog.status(&name, now_ms());
                 Ok(ResponseBody::Status(Box::new(status)))
+            }
+            Request::Isolations(stream) => {
+                self.read_barrier(false).await?;
+                let guard = self.handle.applied.read().expect("applied read");
+                Ok(ResponseBody::Isolations(guard.catalog.isolations(&stream)))
             }
             Request::Isolation { stream, failure_id } => {
                 self.read_barrier(false).await?;
@@ -1332,6 +1405,231 @@ mod tests {
             node.stop();
             let _ = std::fs::remove_dir_all(&node.dir);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overview_pipeline_and_isolations_work_on_native_and_via_follower_proxy() -> Result<()>
+    {
+        let (mut nodes, _peers, token) =
+            spawn_3node("console_reads", DEFAULT_SNAPSHOT_LOGS).await?;
+        let leader_idx = wait_leader(&nodes).await?;
+        let follower_idx = (leader_idx + 1) % 3;
+        let follower_url = nodes[follower_idx].url.clone();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while nodes[follower_idx]
+            .control
+            .as_ref()
+            .unwrap()
+            .ready()
+            .await
+            .is_err()
+        {
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("follower never became ready");
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let leader = nodes[leader_idx].control.as_ref().unwrap();
+        let ResponseBody::Write(Reply::Pipeline(view)) = leader
+            .request(Request::Write(Command::Configure {
+                stream: "events".into(),
+                pipeline: Box::new(test_pipeline()),
+                now: None,
+                check_pending_routes: true,
+            }))
+            .await?
+        else {
+            anyhow::bail!("configure failed");
+        };
+        assert_eq!((*view).unwrap().revision, 1);
+
+        let http = reqwest::Client::new();
+        let overview_resp: ResponseBody = http
+            .post(format!("{follower_url}/_control"))
+            .bearer_auth(&token)
+            .json(&Request::Overview)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let ResponseBody::Overview(overview) = overview_resp else {
+            anyhow::bail!("expected overview response");
+        };
+        assert_eq!(overview.backend, MetadataBackend::Native);
+        assert_eq!(overview.streams.len(), 1);
+        assert_eq!(overview.streams[0].stream_id, "events");
+        let native = overview
+            .native
+            .as_ref()
+            .context("expected native cluster info")?;
+        assert_eq!(native.role, "leader");
+        assert_eq!(native.peer_count, 3);
+        assert!(native.last_applied >= 1);
+
+        let pipe_resp: ResponseBody = http
+            .post(format!("{follower_url}/_control"))
+            .bearer_auth(&token)
+            .json(&Request::Pipeline("events".into()))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let ResponseBody::Pipeline(pipe) = pipe_resp else {
+            anyhow::bail!("expected pipeline response");
+        };
+        let pipe = (*pipe).context("missing configured pipeline")?;
+        assert_eq!(pipe.revision, 1);
+        assert_eq!(pipe.pipeline.shards, 1);
+
+        let iso_resp: ResponseBody = http
+            .post(format!("{follower_url}/_control"))
+            .bearer_auth(&token)
+            .json(&Request::Isolations("events".into()))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(matches!(iso_resp, ResponseBody::Isolations(Some(items)) if items.is_empty()));
+
+        let missing_resp: ResponseBody = http
+            .post(format!("{follower_url}/_control"))
+            .bearer_auth(&token)
+            .json(&Request::Isolations("unknown".into()))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(matches!(missing_resp, ResponseBody::Isolations(None)));
+
+        for node in &mut nodes {
+            node.stop();
+            let _ = std::fs::remove_dir_all(&node.dir);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "benchmark"]
+    async fn bench_native_overview_64x64_uncached_vs_cached() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("rf_bench_ov_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir)?;
+        let ctrl = NativeControl::open(NativeOptions::single(
+            dir.clone(),
+            "http://127.0.0.1:18099".into(),
+            "bench-token-123456".into(),
+        ))
+        .await?;
+
+        let pipe = Pipeline {
+            shards: 64,
+            parallelism: 8,
+            autoscale: true,
+            idle_suspend_ms: None,
+            max_backlog_bytes: 20 * 1024 * 1024 * 1024,
+            window_budget: Default::default(),
+            max_state_bytes: crate::default_state_bytes(),
+            raw: Some(Sink::Object {
+                prefix: "raw".into(),
+            }),
+            compute: Some(crate::Compute {
+                sink: Sink::Object {
+                    prefix: "agg".into(),
+                },
+                sql: "SELECT count(*) FROM input".into(),
+                schema: serde_json::Value::Null,
+                window_ms: Some(60_000),
+                event_time: true,
+                global_window: false,
+                stages: Vec::new(),
+                inputs: Default::default(),
+                incremental: None,
+            }),
+        };
+        for i in 0..64 {
+            let stream = format!("stream-{i:02}");
+            ctrl.request(Request::Write(Command::Configure {
+                stream: stream.clone(),
+                pipeline: Box::new(pipe.clone()),
+                now: None,
+                check_pending_routes: true,
+            }))
+            .await?;
+            // Commit 32 distinct event-time windows across 32 shards per stream (2,048 open windows total!)
+            let wal = format!("wal/bench-{i}");
+            ctrl.request(Request::Write(Command::Prepare {
+                object: wal.clone(),
+                now: 0,
+            }))
+            .await?;
+            let parts: Vec<Part> = (0..32u16)
+                .map(|shard| Part {
+                    stream: stream.clone(),
+                    revision: 1,
+                    shard,
+                    batch_id: format!("b-{i}-{shard}"),
+                    idem: None,
+                    digest: [i as u8; 32],
+                    records: 10,
+                    content_type: wal_format::NDJSON.into(),
+                    schema_version: None,
+                    event_time_ms: Some(1_700_000_000_000 + u64::from(shard) * 60_000),
+                    source: None,
+                    partition: None,
+                    relay: None,
+                    frame: wal_format::Frame {
+                        offset: 8,
+                        length: 64,
+                        original_len: 128,
+                        sha256: [1; 32],
+                    },
+                })
+                .collect();
+            ctrl.request(Request::Write(Command::Commit {
+                object: wal,
+                parts,
+                now: 0,
+                limits: Default::default(),
+            }))
+            .await?;
+        }
+
+        let iters = 200usize;
+        // Baseline: uncached full catalog scan (demand + all_statuses)
+        let t_uncached = std::time::Instant::now();
+        for _ in 0..iters {
+            let guard = ctrl.handle.applied.read().expect("applied read");
+            let now = now_ms().max(guard.catalog.pg_clock());
+            let _d = guard.catalog.demand(now);
+            let _s = guard.catalog.all_statuses(now);
+        }
+        let dt_uncached = t_uncached.elapsed();
+
+        // Warm up cache
+        let _ = ctrl.request(Request::Overview).await?;
+        let t_cached = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = ctrl.request(Request::Overview).await?;
+        }
+        let dt_cached = t_cached.elapsed();
+
+        eprintln!(
+            "BENCH native_overview (64 streams x 64 shards, 2048 open windows, {} iters): uncached={:.2?} ({:.1} us/op), cached={:.2?} ({:.1} us/op), speedup={:.1}x",
+            iters,
+            dt_uncached,
+            dt_uncached.as_secs_f64() * 1e6 / iters as f64,
+            dt_cached,
+            dt_cached.as_secs_f64() * 1e6 / iters as f64,
+            dt_uncached.as_secs_f64() / dt_cached.as_secs_f64(),
+        );
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -393,87 +393,19 @@ impl Catalog {
 
     pub(crate) fn status(&self, stream: &str, now: u64) -> Option<Status> {
         let s = self.streams.get(stream)?;
+        Some(s.status(stream, now.max(self.clock)))
+    }
+
+    pub(crate) fn all_statuses(&self, now: u64) -> Vec<Status> {
         let now = now.max(self.clock);
-        let mut status = Status {
-            stream_id: stream.to_owned(),
-            max_state_bytes: s.config.pipeline.max_state_bytes,
-            compute_blocked: Vec::new(),
-            compute_failures: Vec::new(),
-            delivery_failures: Vec::new(),
-            isolated_compute_count: s.isolated.len(),
-            job: s.job.clone(),
-            revision: s.config.revision,
-            high_watermark: s.high,
-            raw_cursor: s.high,
-            compute_cursor: s.high,
-            raw_lag_bytes: 0,
-            compute_lag_bytes: 0,
-            wal_backlog_bytes: s.bytes,
-            pending_batches: 0,
-            open_windows: s.window_totals.count,
-            window_budget: s.config.pipeline.window_budget,
-            window_usage: s.window_usage(now),
-            next_fire_ts: None,
-            event_watermark_ms: s.event_watermark_ms,
-            last_window_wake_ts: s.last_window_wake_ts,
-            checkpoint: s.checkpoints.latest(),
-            shards: s.config.pipeline.shards,
-            parallelism: s.config.pipeline.parallelism,
-            compute_parallelism: s.rescaling_from.unwrap_or(s.config.pipeline.parallelism),
-            rescale_epoch: s.rescale_epoch,
-            raw_target_slots: s.demand(Lane::Raw, now),
-            compute_target_slots: s.demand(Lane::Compute, now),
-            state: "suspended".to_owned(),
-        };
-        let mut computing = false;
-        for shard in s.shards.values() {
-            computing |= shard.compute.leased(now);
-            status.compute_blocked.extend(shard.compute.blocked.clone());
-            status
-                .compute_failures
-                .extend(shard.compute.failure.clone());
-            status
-                .delivery_failures
-                .extend(shard.raw.delivery_failure.clone());
-            status
-                .delivery_failures
-                .extend(shard.compute.delivery_failure.clone());
-            status.pending_batches += shard.batches.len();
-            let raw = &shard.raw.backlog;
-            let compute = &shard.compute.backlog;
-            status.raw_cursor = status.raw_cursor.min(raw.cursor(s.high));
-            status.compute_cursor = status.compute_cursor.min(compute.cursor(s.high));
-            status.raw_lag_bytes += raw.bytes;
-            status.compute_lag_bytes += compute.bytes;
-            if let Some(window) = shard.next_wall_window() {
-                status.next_fire_ts = Some(
-                    status
-                        .next_fire_ts
-                        .map_or(window.end_ms, |next| next.min(window.end_ms)),
-                );
-            }
-        }
-        if s.rescaling_from.is_some() {
-            status.state = "rescaling".to_owned();
-        } else if (!status.compute_blocked.is_empty()
-            || status
-                .compute_failures
-                .iter()
-                .any(|failure| failure.report.requires_action))
-            && status.raw_target_slots == 0
-            && status.compute_target_slots == 0
-        {
-            status.state = "blocked".to_owned();
-        } else if let Some(job) = &s.job {
-            status.state = job.phase.name().to_owned();
-        } else if status.pending_batches != 0 || computing {
-            status.state = "active".to_owned();
-        } else if status.compute_target_slots != 0 {
-            status.state = "waking".to_owned();
-        } else if status.open_windows != 0 {
-            status.state = "waiting_for_window".to_owned();
-        }
-        Some(status)
+        self.streams
+            .iter()
+            .map(|(name, s)| s.status(name, now))
+            .collect()
+    }
+
+    pub(crate) fn pipeline(&self, stream: &str) -> Option<&PipelineView> {
+        self.streams.get(stream).map(|s| &s.config)
     }
 
     pub(crate) fn demand(&self, now: u64) -> Demand {
@@ -1129,36 +1061,185 @@ fn window_input<'a>(pipeline: &'a Pipeline, input: &str) -> Option<&'a serde_jso
 }
 
 impl Pipeline {
-    fn validate_shape(&self) -> Outcome<()> {
-        if self.shards == 0
-            || self.shards > MAX_SHARDS
-            || self.parallelism == 0
-            || self.parallelism > self.shards
-            || self.max_backlog_bytes == 0
-            || self.window_budget.max_open_windows == 0
-            || self.window_budget.max_input_bytes == 0
-            || self.idle_suspend_ms == Some(0)
-            || !(MIN_STATE_BYTES..=MAX_STATE_BYTES).contains(&self.max_state_bytes)
-            || (self.raw.is_none() && self.compute.is_none())
-            || self
-                .compute
-                .as_ref()
-                .and_then(|c| c.window_ms)
-                .is_some_and(|ms| !(100..=86_400_000).contains(&ms))
-            || self.compute.as_ref().is_some_and(|c| {
-                (c.incremental.is_some() || !c.inputs.is_empty() || c.event_time || c.global_window)
-                    && c.window_ms.is_none()
-                    || c.incremental.is_some() && !c.inputs.is_empty()
-                    || c.incremental.is_some() && c.global_window
-            })
-        {
-            return Err(Problem::Invalid);
+    pub fn validate_shape(&self) -> Outcome<()> {
+        self.validate_shape_detailed().map_err(|_| Problem::Invalid)
+    }
+
+    pub fn validate_shape_detailed(&self) -> Result<(), String> {
+        if self.shards == 0 || self.shards > MAX_SHARDS {
+            return Err(format!(
+                "shards must be between 1 and {MAX_SHARDS} (got {})",
+                self.shards
+            ));
+        }
+        if self.parallelism == 0 || self.parallelism > self.shards {
+            return Err(format!(
+                "parallelism ({}) must be between 1 and shards ({})",
+                self.parallelism, self.shards
+            ));
+        }
+        if self.raw.is_none() && self.compute.is_none() {
+            return Err("at least one of raw or compute lane must be configured".into());
+        }
+        if self.max_backlog_bytes == 0 {
+            return Err("max_backlog_bytes must be greater than 0".into());
+        }
+        if self.window_budget.max_open_windows == 0 || self.window_budget.max_input_bytes == 0 {
+            return Err(
+                "window_budget.max_open_windows and max_input_bytes must be greater than 0".into(),
+            );
+        }
+        if self.idle_suspend_ms == Some(0) {
+            return Err("idle_suspend_ms must be greater than 0 when enabled".into());
+        }
+        if !(MIN_STATE_BYTES..=MAX_STATE_BYTES).contains(&self.max_state_bytes) {
+            return Err(format!(
+                "max_state_bytes must be between {MIN_STATE_BYTES} and {MAX_STATE_BYTES} bytes (1–64 MiB)"
+            ));
+        }
+        if let Some(compute) = &self.compute {
+            if let Some(ms) = compute.window_ms
+                && !(100..=86_400_000).contains(&ms)
+            {
+                return Err(
+                    "compute.window_ms must be between 100 ms and 86,400,000 ms (24 h)".into(),
+                );
+            }
+            if compute.window_ms.is_none()
+                && (compute.incremental.is_some()
+                    || !compute.inputs.is_empty()
+                    || compute.event_time
+                    || compute.global_window)
+            {
+                return Err(
+                    "event_time, global_window, named inputs, and incremental aggregation require compute.window_ms".into(),
+                );
+            }
+            if compute.incremental.is_some() && !compute.inputs.is_empty() {
+                return Err(
+                    "incremental aggregation requires a single input (cannot combine with compute.inputs)".into(),
+                );
+            }
+            if compute.incremental.is_some() && compute.global_window {
+                return Err(
+                    "incremental aggregation cannot be combined with compute.global_window".into(),
+                );
+            }
         }
         Ok(())
     }
 }
 
 impl Stream {
+    fn status(&self, stream: &str, now: u64) -> Status {
+        let mut status = Status {
+            stream_id: stream.to_owned(),
+            max_state_bytes: self.config.pipeline.max_state_bytes,
+            compute_blocked: Vec::new(),
+            compute_failures: Vec::new(),
+            delivery_failures: Vec::new(),
+            isolated_compute_count: self.isolated.len(),
+            job: self.job.clone(),
+            revision: self.config.revision,
+            high_watermark: self.high,
+            raw_cursor: self.high,
+            compute_cursor: self.high,
+            raw_lag_bytes: 0,
+            compute_lag_bytes: 0,
+            wal_backlog_bytes: self.bytes,
+            pending_batches: 0,
+            open_windows: self.window_totals.count,
+            window_budget: self.config.pipeline.window_budget,
+            window_usage: WindowUsage {
+                input_bytes: self.window_totals.input_bytes,
+                rejected_batches: self.window_rejections,
+                ..WindowUsage::default()
+            },
+            next_fire_ts: None,
+            event_watermark_ms: self.event_watermark_ms,
+            last_window_wake_ts: self.last_window_wake_ts,
+            checkpoint: self.checkpoints.latest(),
+            shards: self.config.pipeline.shards,
+            parallelism: self.config.pipeline.parallelism,
+            compute_parallelism: self
+                .rescaling_from
+                .unwrap_or(self.config.pipeline.parallelism),
+            rescale_epoch: self.rescale_epoch,
+            raw_target_slots: self.demand(Lane::Raw, now),
+            compute_target_slots: self.demand(Lane::Compute, now),
+            state: "suspended".to_owned(),
+        };
+        let mut computing = false;
+        let check_windows = self.window_totals.count > 0;
+        for shard in self.shards.values() {
+            computing |= shard.compute.leased(now);
+            status.compute_blocked.extend(shard.compute.blocked.clone());
+            status
+                .compute_failures
+                .extend(shard.compute.failure.clone());
+            status
+                .delivery_failures
+                .extend(shard.raw.delivery_failure.clone());
+            status
+                .delivery_failures
+                .extend(shard.compute.delivery_failure.clone());
+            status.pending_batches += shard.batches.len();
+            let raw = &shard.raw.backlog;
+            let compute = &shard.compute.backlog;
+            status.raw_cursor = status.raw_cursor.min(raw.cursor(self.high));
+            status.compute_cursor = status.compute_cursor.min(compute.cursor(self.high));
+            status.raw_lag_bytes += raw.bytes;
+            status.compute_lag_bytes += compute.bytes;
+            if check_windows && !shard.windows.is_empty() {
+                let mut found_wall = false;
+                for window in shard.windows.values() {
+                    if !window.compute.event_time {
+                        if !found_wall {
+                            found_wall = true;
+                            status.next_fire_ts = Some(
+                                status
+                                    .next_fire_ts
+                                    .map_or(window.end_ms, |next| next.min(window.end_ms)),
+                            );
+                        }
+                    } else if self
+                        .event_watermark_ms
+                        .is_none_or(|frontier| frontier < window.end_ms)
+                    {
+                        status.window_usage.waiting_for_watermark += 1;
+                        if let Some(opened) = window.opened_at {
+                            status.window_usage.oldest_watermark_wait_ms = status
+                                .window_usage
+                                .oldest_watermark_wait_ms
+                                .max(now.saturating_sub(opened));
+                        }
+                    }
+                }
+            }
+        }
+        if self.rescaling_from.is_some() {
+            status.state = "rescaling".to_owned();
+        } else if (!status.compute_blocked.is_empty()
+            || status
+                .compute_failures
+                .iter()
+                .any(|failure| failure.report.requires_action))
+            && status.raw_target_slots == 0
+            && status.compute_target_slots == 0
+        {
+            status.state = "blocked".to_owned();
+        } else if let Some(job) = &self.job {
+            status.state = job.phase.name().to_owned();
+        } else if status.pending_batches != 0 || computing {
+            status.state = "active".to_owned();
+        } else if status.compute_target_slots != 0 {
+            status.state = "waking".to_owned();
+        } else if status.open_windows != 0 {
+            status.state = "waiting_for_window".to_owned();
+        }
+        status
+    }
+
     fn new(config: PipelineView) -> Self {
         Self {
             compute_revision: config.revision,

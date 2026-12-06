@@ -747,3 +747,56 @@ pub struct Demand {
     pub warm_slots: usize,
     pub warm_target: usize,
 }
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MetadataBackend {
+    Postgres,
+    Native,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NativeClusterInfo {
+    pub node_id: u64,
+    pub role: String,
+    pub term: u64,
+    pub leader_id: Option<u64>,
+    pub leader_url: Option<String>,
+    pub peer_count: usize,
+    pub last_applied: u64,
+    pub snapshot_index: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClusterOverview {
+    pub backend: MetadataBackend,
+    pub clock_ms: u64,
+    pub demand: Demand,
+    pub streams: Vec<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeClusterInfo>,
+}
+
+/// Arc-backed handle for `ClusterOverview` enabling O(1) zero-clone snapshot reads.
+#[derive(Clone, Debug)]
+pub struct SharedOverview(pub std::sync::Arc<ClusterOverview>);
+
+impl std::ops::Deref for SharedOverview {
+    type Target = ClusterOverview;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SharedOverview {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedOverview {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ClusterOverview::deserialize(deserializer).map(|v| Self(std::sync::Arc::new(v)))
+    }
+}

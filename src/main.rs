@@ -1,6 +1,7 @@
 mod api;
 mod checkpoint;
 mod compute;
+mod console;
 mod dql;
 mod gc;
 mod ingest;
@@ -22,6 +23,7 @@ use axum::{
     Router,
     http::{HeaderValue, StatusCode},
     middleware,
+    response::Redirect,
     routing::get,
 };
 use control_plane::{Client, Control, DEFAULT_SNAPSHOT_LOGS, Lane, NativeOptions};
@@ -38,6 +40,7 @@ enum Role {
     Raw,
     Compute,
     Warm,
+    Console,
 }
 
 impl Role {
@@ -49,7 +52,8 @@ impl Role {
             "raw" => Ok(Self::Raw),
             "compute" => Ok(Self::Compute),
             "warm" => Ok(Self::Warm),
-            _ => bail!("usage: rustflux [all|control|ingest|raw|compute|warm]"),
+            "console" => Ok(Self::Console),
+            _ => bail!("usage: rustflux [all|control|ingest|raw|compute|warm|console]"),
         }
     }
 }
@@ -96,12 +100,27 @@ async fn main() -> Result<()> {
     blocked_urls.extend(meta_peers.values().cloned());
     let blocked_authorities = std::sync::Arc::new(ssrf::authorities(&blocked_urls));
     let mut client = Client::new(http.clone(), urls, internal.clone());
-    let store = storage::from_env(role == Role::All)?;
+    let store = if role == Role::Console {
+        if env::var_os("RUSTFLUX_S3_BUCKET").is_some() {
+            Some(storage::from_env(false)?)
+        } else {
+            None
+        }
+    } else {
+        Some(storage::from_env(role == Role::All)?)
+    };
     let temporary_meta = (env::var("RUSTFLUX_STORAGE").as_deref() == Ok("memory"))
         .then(|| tempfile::Builder::new().prefix("rustflux-meta-").tempdir())
         .transpose()?;
     let restore_mode = env::var("RUSTFLUX_RESTORE_MODE").as_deref() == Ok("1");
     let runtime = compute::runtime()?;
+    let cors = console::CorsAllowlist::from_env();
+    let mount_console = match role {
+        Role::Console => true,
+        Role::All => env::var("RUSTFLUX_CONSOLE").as_deref() != Ok("0"),
+        Role::Ingest => env::var("RUSTFLUX_CONSOLE").as_deref() == Ok("1"),
+        _ => false,
+    };
 
     let mut router = Router::new().route("/healthz", get(|| async { StatusCode::NO_CONTENT }));
     let mut control = None;
@@ -161,89 +180,122 @@ async fn main() -> Result<()> {
             token != admin && token != internal && admin != internal,
             "ingest, admin and internal tokens must differ"
         );
-        let (ingest, writer) = ingest::Ingest::channel(client.clone(), store.clone());
+        let api_store = store
+            .clone()
+            .context("object storage is required for ingest")?;
+        let (ingest, writer) = ingest::Ingest::channel(client.clone(), api_store.clone());
         router = router.merge(api::router(
             Api {
                 control: client.clone(),
                 runtime: runtime.clone(),
                 ingest: Some(ingest),
-                store: store.clone(),
+                store: Some(api_store),
                 restore_mode,
                 blocked_authorities,
                 inbox_reads: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
+                overview_cache: std::sync::Arc::new(std::sync::RwLock::new(None)),
             },
             Auth::new(&token),
             Auth::new(&admin),
             Auth::new(&internal),
+            cors,
         ));
         batcher = Some(tokio::spawn(writer.run()));
+    } else if role == Role::Console {
+        let admin = secret("RUSTFLUX_ADMIN_TOKEN")?;
+        ensure!(admin != internal, "admin and internal tokens must differ");
+        router = router
+            .route("/", get(|| async { Redirect::temporary("/console/") }))
+            .merge(api::management_router(
+                Api {
+                    control: client.clone(),
+                    runtime: runtime.clone(),
+                    ingest: None,
+                    store: store.clone(),
+                    restore_mode,
+                    blocked_authorities,
+                    inbox_reads: std::sync::Arc::new(tokio::sync::Semaphore::new(16)),
+                    overview_cache: std::sync::Arc::new(std::sync::RwLock::new(None)),
+                },
+                Auth::new(&admin),
+                cors,
+            ));
+    }
+    if mount_console {
+        router = router.merge(console::router());
     }
 
     let (stop, watch) = watch::channel(false);
     let mut jobs = JoinSet::new();
     if let Some(node) = &control {
+        let control_store = store
+            .clone()
+            .context("object storage is required for control")?;
         jobs.spawn(node.clone().reconcile(watch.clone()));
         jobs.spawn(manifest::run(
             node.clone(),
             client.clone(),
-            store.clone(),
+            control_store.clone(),
             watch.clone(),
         ));
         jobs.spawn(gc::run(
             node.clone(),
             client.clone(),
-            store.clone(),
+            control_store.clone(),
             watch.clone(),
         ));
         if !restore_mode {
             jobs.spawn(gc::sweep(
                 node.clone(),
                 client.clone(),
-                store.clone(),
+                control_store,
                 watch.clone(),
             ));
         }
     }
-    let worker = worker::Worker {
-        control: client,
-        store,
-        http,
-        sink_http,
-        runtime,
-        ingest_url,
-        internal_token: internal,
-    };
-    for (lane, enabled, slots) in [
-        (Lane::Raw, matches!(role, Role::All | Role::Raw), 8),
-        (
-            Lane::Compute,
-            matches!(role, Role::All | Role::Compute | Role::Warm),
-            if role == Role::Warm { 1 } else { 4 },
-        ),
-    ] {
-        if enabled {
-            let slots = env::var("RUSTFLUX_WORKER_SLOTS")
-                .ok()
-                .map(|slots| slots.parse::<usize>())
-                .transpose()?
-                .unwrap_or(slots);
-            ensure!(
-                (1..=64).contains(&slots),
-                "worker slots must be between 1 and 64"
-            );
-            if role == Role::Warm {
-                jobs.spawn(worker::warm_heartbeat(
-                    worker.control.clone(),
-                    slots as u16,
-                    watch.clone(),
-                ));
-            }
-            for _ in 0..slots {
-                let worker = worker.clone();
-                let watch = watch.clone();
-                jobs.spawn(async move {
-                    worker.run(lane, watch).await;
-                });
+    let has_workers = matches!(role, Role::All | Role::Raw | Role::Compute | Role::Warm);
+    if has_workers {
+        let worker = worker::Worker {
+            control: client,
+            store: store.context("object storage is required for workers")?,
+            http,
+            sink_http,
+            runtime,
+            ingest_url,
+            internal_token: internal,
+        };
+        for (lane, enabled, slots) in [
+            (Lane::Raw, matches!(role, Role::All | Role::Raw), 8),
+            (
+                Lane::Compute,
+                matches!(role, Role::All | Role::Compute | Role::Warm),
+                if role == Role::Warm { 1 } else { 4 },
+            ),
+        ] {
+            if enabled {
+                let slots = env::var("RUSTFLUX_WORKER_SLOTS")
+                    .ok()
+                    .map(|slots| slots.parse::<usize>())
+                    .transpose()?
+                    .unwrap_or(slots);
+                ensure!(
+                    (1..=64).contains(&slots),
+                    "worker slots must be between 1 and 64"
+                );
+                if role == Role::Warm {
+                    jobs.spawn(worker::warm_heartbeat(
+                        worker.control.clone(),
+                        slots as u16,
+                        watch.clone(),
+                    ));
+                }
+                for _ in 0..slots {
+                    let worker = worker.clone();
+                    let watch = watch.clone();
+                    jobs.spawn(async move {
+                        worker.run(lane, watch).await;
+                    });
+                }
             }
         }
     }

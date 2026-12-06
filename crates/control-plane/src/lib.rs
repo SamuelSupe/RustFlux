@@ -141,7 +141,10 @@ impl Control {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Request {
     Write(Command),
+    Overview,
+    Pipeline(String),
     Status(String),
+    Isolations(String),
     Isolation {
         stream: String,
         failure_id: u64,
@@ -157,7 +160,10 @@ pub enum Request {
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ResponseBody {
     Write(Reply),
+    Overview(SharedOverview),
+    Pipeline(Box<Option<PipelineView>>),
     Status(Box<Option<Status>>),
+    Isolations(Option<Vec<Isolation>>),
     Isolation(Box<Option<Isolation>>),
     CheckpointOrphans(Vec<String>),
     Admit(Outcome<Admission>),
@@ -313,7 +319,8 @@ impl Client {
                 | Command::CompletePrefix { .. }
                 | Command::CheckpointBarrier { .. }
                 | Command::Collect { .. },
-            ) => Duration::from_secs(5),
+            )
+            | Request::Overview => Duration::from_secs(5),
             _ => Duration::from_secs(2),
         };
         if let Some((url, control)) = &self.inner.local

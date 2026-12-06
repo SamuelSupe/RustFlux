@@ -31,6 +31,9 @@ const SQL_READ_STREAM: &str = "SELECT kind,owner,field,body FROM rustflux_catalo
 const SQL_READ_ISOLATION: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1
      WHERE kind=1 AND owner=$1 AND (field='0' OR field=$2)";
 
+const SQL_READ_ISOLATIONS: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1
+     WHERE kind=1 AND owner=$1 AND field NOT LIKE 'd:%' AND (field='0' OR field LIKE 'i:%')";
+
 const SQL_READ_MANIFEST: &str =
     "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=$1 AND field='0'";
 
@@ -156,6 +159,8 @@ pub(super) async fn lock(
 #[derive(Clone, Copy)]
 pub(super) enum ReadScope<'a> {
     Stream(&'a str),
+    Pipeline(&'a str),
+    Isolations(&'a str),
     Isolation(&'a str, u64),
     Manifest(&'a str),
     Metrics,
@@ -168,8 +173,9 @@ pub(super) async fn prepare_read_rows(
 ) -> Result<Statement> {
     let sql = match scope {
         ReadScope::Stream(_) => SQL_READ_STREAM,
+        ReadScope::Pipeline(_) | ReadScope::Manifest(_) => SQL_READ_MANIFEST,
+        ReadScope::Isolations(_) => SQL_READ_ISOLATIONS,
         ReadScope::Isolation(_, _) => SQL_READ_ISOLATION,
-        ReadScope::Manifest(_) => SQL_READ_MANIFEST,
         ReadScope::Metrics => SQL_READ_METRICS,
     };
     stmts.prepare(tx, sql).await
@@ -181,7 +187,10 @@ pub(super) async fn query_read_rows(
     scope: ReadScope<'_>,
 ) -> Result<Rows> {
     let data = match scope {
-        ReadScope::Stream(name) | ReadScope::Manifest(name) => tx.query(stmt, &[&name]).await?,
+        ReadScope::Stream(name)
+        | ReadScope::Pipeline(name)
+        | ReadScope::Isolations(name)
+        | ReadScope::Manifest(name) => tx.query(stmt, &[&name]).await?,
         ReadScope::Isolation(name, failure_id) => {
             tx.query(stmt, &[&name, &format!("i:{failure_id}")]).await?
         }
