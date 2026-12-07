@@ -198,6 +198,14 @@ impl ApiError {
     pub fn busy() -> Self {
         Self::new(StatusCode::TOO_MANY_REQUESTS, "ingest capacity reached")
     }
+
+    fn coordination_unavailable(error: anyhow::Error) -> Self {
+        tracing::warn!(%error, "cluster operation could not be confirmed");
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cluster operation could not be confirmed; check cluster status before retrying",
+        )
+    }
 }
 
 impl From<Problem> for ApiError {
@@ -951,7 +959,7 @@ async fn transfer_leader(State(api): State<Api>, body: Bytes) -> ApiResult<impl 
             target_node_id: req.target_node_id,
         })
         .await
-        .map_err(ApiError::unavailable)?
+        .map_err(ApiError::coordination_unavailable)?
     {
         ResponseBody::TransferLeader(Ok(res)) => {
             api.invalidate_overview();
@@ -969,7 +977,7 @@ async fn trigger_snapshot(State(api): State<Api>) -> ApiResult<impl IntoResponse
         .control
         .request(ControlRequest::TriggerSnapshot)
         .await
-        .map_err(ApiError::unavailable)?
+        .map_err(ApiError::coordination_unavailable)?
     {
         ResponseBody::TriggerSnapshot(Ok(res)) => {
             api.invalidate_overview();
@@ -996,7 +1004,7 @@ async fn change_cluster_member(
         .control
         .request(ControlRequest::MembershipChange(change))
         .await
-        .map_err(ApiError::unavailable)?
+        .map_err(ApiError::coordination_unavailable)?
     {
         ResponseBody::MembershipChange(Ok(res)) => {
             api.invalidate_overview();

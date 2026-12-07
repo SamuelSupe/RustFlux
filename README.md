@@ -79,6 +79,8 @@ On a fresh stream, the receipt covers sequences **1–2**. After the raw and com
 
 To run with the built-in native Raft coordination backend on the same S3 setup, select `RUSTFLUX_META_BACKEND=native`, set `RUSTFLUX_META_DIR` to a dedicated writable directory, and use a fresh S3 root. Existing `all` deployments with `RUSTFLUX_POSTGRES_URL` still use PostgreSQL by default. See the [native coordination deployment and operations guide](docs/operations.md#native-coordination) for dynamic membership, graceful leader transfer, inter-node mTLS, and migration.
 
+Upgrading a native v0.3 or v0.4 deployment to v0.5.0 requires restoring final suspension manifests into fresh metadata directories. Follow the [native v1 upgrade procedure](docs/operations.md#upgrading-native-v1-metadata-to-v2) before switching versions.
+
 ## Management console
 
 With Node.js 24, build the web assets before compiling RustFlux. The Dockerfile builds and embeds the assets automatically.

@@ -278,7 +278,11 @@ pub(super) async fn start(opt: NativeOptions) -> Result<ConsensusHandle> {
         .cluster_id
         .clone()
         .or_else(|| (!opt.peers.is_empty()).then(|| derive_cluster_id(&opt.peers)));
-    let transport = PeerTransport::new(opt.internal_token.clone(), opt.tls.as_ref())?;
+    let transport = PeerTransport::new(
+        opt.internal_token.clone(),
+        opt.internal_token_previous.clone(),
+        opt.tls.as_ref(),
+    )?;
     let (data_dir, node_id, join, peers) = (
         opt.data_dir.clone(),
         opt.node_id,

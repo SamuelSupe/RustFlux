@@ -178,6 +178,18 @@ pub enum Request {
     },
 }
 
+impl Request {
+    fn changes_state(&self) -> bool {
+        matches!(
+            self,
+            Self::Write(_)
+                | Self::MembershipChange(_)
+                | Self::TransferLeader { .. }
+                | Self::TriggerSnapshot
+        )
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub enum ResponseBody {
     Write(Reply),
@@ -253,13 +265,32 @@ async fn handle_control_http(
 }
 
 enum SendError {
-    /// Explicit 503 or connection error before execution: safe to retry across failover windows.
+    /// Rejection or connection error before execution.
     Retryable {
         err: anyhow::Error,
         hint_idx: Option<usize>,
     },
-    /// Timeout or transport failure after dispatch: stop multi-pass retry to avoid duplicating ambiguous writes.
+    /// The endpoint may have executed the request without returning a valid reply.
     Uncertain(anyhow::Error),
+}
+
+/// Remain compatible with peers that still use the previous token during a rollout.
+/// A 401 is returned before the authenticated handler can run.
+pub async fn send_with_internal_token(
+    req: reqwest::RequestBuilder,
+    token: &str,
+    previous: Option<&str>,
+) -> reqwest::Result<reqwest::Response> {
+    let fallback = previous
+        .filter(|old| *old != token)
+        .and_then(|old| req.try_clone().map(|retry| retry.bearer_auth(old)));
+    let response = req.bearer_auth(token).send().await?;
+    if response.status() == StatusCode::UNAUTHORIZED
+        && let Some(retry) = fallback
+    {
+        return retry.send().await;
+    }
+    Ok(response)
 }
 
 #[derive(Clone)]
@@ -271,6 +302,7 @@ struct ClientInner {
     http: reqwest::Client,
     urls: Vec<String>,
     token: String,
+    previous_token: Option<String>,
     preferred: AtomicUsize,
     leader_hint: AtomicUsize,
     local: Option<(String, Control)>,
@@ -287,11 +319,19 @@ impl Client {
                 http,
                 urls,
                 token,
+                previous_token: None,
                 preferred: AtomicUsize::new(0),
                 leader_hint: AtomicUsize::new(usize::MAX),
                 local: None,
             }),
         }
+    }
+
+    pub fn with_previous_token(mut self, previous_token: Option<String>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("configure client before sharing it")
+            .previous_token = previous_token;
+        self
     }
 
     pub fn use_local(&mut self, url: String, control: Control) {
@@ -301,6 +341,7 @@ impl Client {
     }
 
     pub async fn request(&self, request: Request) -> Result<ResponseBody> {
+        let changes_state = request.changes_state();
         let count = self.inner.urls.len();
         let max_passes = if count > 1 { 3 } else { 1 };
         let mut last = anyhow!("no control endpoint available");
@@ -374,6 +415,9 @@ impl Client {
                                 Ordering::Relaxed,
                             );
                         }
+                        if changes_state {
+                            return Err(err.context("control request outcome is unknown"));
+                        }
                         last = err;
                     }
                 }
@@ -412,6 +456,13 @@ impl Client {
         {
             return match tokio::time::timeout(timeout, control.request(request.clone())).await {
                 Ok(Ok(resp)) => Ok(resp),
+                Ok(Err(err))
+                    if request.changes_state()
+                        && matches!(control.0.as_ref(), Backend::Native(_))
+                        && !native::not_leader(&err) =>
+                {
+                    Err(SendError::Uncertain(err))
+                }
                 Ok(Err(err)) => Err(SendError::Retryable {
                     err,
                     hint_idx: None,
@@ -419,15 +470,18 @@ impl Client {
                 Err(err) => Err(SendError::Uncertain(err.into())),
             };
         }
-        let response = match self
+        let req = self
             .inner
             .http
             .post(format!("{base}/_control"))
-            .bearer_auth(&self.inner.token)
             .timeout(timeout)
-            .json(request)
-            .send()
-            .await
+            .json(request);
+        let response = match send_with_internal_token(
+            req,
+            &self.inner.token,
+            self.inner.previous_token.as_deref(),
+        )
+        .await
         {
             Ok(resp) => resp,
             Err(err) => {
@@ -453,6 +507,12 @@ impl Client {
         }
 
         let status = response.status();
+        if status == StatusCode::UNAUTHORIZED {
+            return Err(SendError::Retryable {
+                err: anyhow!("control endpoint {base} rejected authentication"),
+                hint_idx: None,
+            });
+        }
         if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
             return Err(SendError::Retryable {
                 err: anyhow!("control endpoint {base} returned 503 Service Unavailable"),
@@ -486,6 +546,97 @@ pub fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn client_can_use_previous_token_during_a_rolling_upgrade() -> Result<()> {
+        let app = Router::new().route(
+            "/_control",
+            post(|headers: HeaderMap| async move {
+                if headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .is_some_and(|value| value == "Bearer previous-token")
+                {
+                    return Json(ResponseBody::Status(Box::new(None))).into_response();
+                }
+                StatusCode::UNAUTHORIZED.into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let task = tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = Client::new(reqwest::Client::new(), vec![url], "new-token".into())
+            .with_previous_token(Some("previous-token".into()));
+        assert!(matches!(
+            client.request(Request::Status("stream".into())).await?,
+            ResponseBody::Status(_)
+        ));
+        task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn client_does_not_repeat_a_mutation_when_the_outcome_is_unknown() -> Result<()> {
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let urls = [first.local_addr()?, second.local_addr()?].map(|addr| format!("http://{addr}"));
+        let retried = Arc::new(AtomicUsize::new(0));
+        let calls = retried.clone();
+        let a = tokio::spawn(async move {
+            axum::serve(
+                first,
+                Router::new().route(
+                    "/_control",
+                    post(|Json(req): Json<Request>| async move {
+                        if matches!(req, Request::TriggerSnapshot) {
+                            "invalid reply".into_response()
+                        } else {
+                            StatusCode::BAD_GATEWAY.into_response()
+                        }
+                    }),
+                ),
+            )
+            .await
+        });
+        let b = tokio::spawn(async move {
+            axum::serve(
+                second,
+                Router::new().route(
+                    "/_control",
+                    post(move || async move {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        StatusCode::BAD_REQUEST
+                    }),
+                ),
+            )
+            .await
+        });
+        let client = Client::new(
+            reqwest::Client::new(),
+            urls.to_vec(),
+            "internal-token".into(),
+        );
+        for request in [
+            Request::TriggerSnapshot,
+            Request::TransferLeader {
+                target_node_id: None,
+            },
+        ] {
+            // Start at the same endpoint for both failure modes.
+            client.inner.preferred.store(0, Ordering::Relaxed);
+            assert!(
+                client
+                    .request(request)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("outcome is unknown")
+            );
+        }
+        assert_eq!(retried.load(Ordering::Relaxed), 0);
+        a.abort();
+        b.abort();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn client_balances_across_stateless_endpoints_and_fails_over() -> Result<()> {

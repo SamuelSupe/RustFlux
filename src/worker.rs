@@ -6,7 +6,7 @@ use bytes::Bytes;
 use control_plane::{
     COMPUTE_LEASE_MS, CheckpointUpdate, Client, Command, Compute, Data, DeliveryPhase,
     DeliveryReport, FailureReport, Lane, Problem, Reply, Sink, StateLimit, Task, Work,
-    checkpoint_key, compute_id, outbox_key, window_id,
+    checkpoint_key, compute_id, outbox_key, send_with_internal_token, window_id,
 };
 use datafusion::{arrow::record_batch::RecordBatch, execution::runtime_env::RuntimeEnv};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -26,6 +26,7 @@ pub struct Worker {
     pub runtime: Arc<RuntimeEnv>,
     pub ingest_url: Option<String>,
     pub internal_token: String,
+    pub internal_token_previous: Option<String>,
 }
 
 impl Worker {
@@ -698,19 +699,22 @@ impl Worker {
                     .as_deref()
                     .context("a stream route requires a partition key")?;
                 headers.insert("x-input-source", input.parse()?);
-                let mut response = self
+                let request = self
                     .http
                     .post(format!("{base}/_ingest/{stream}"))
-                    .bearer_auth(&self.internal_token)
                     .headers(headers)
                     .header("content-type", kind)
                     .header("x-partition-key", partition)
                     .header("x-idempotency-key", id)
                     .timeout(Duration::from_secs(25))
-                    .body(body)
-                    .send()
-                    .await
-                    .map_err(reqwest::Error::without_url)?;
+                    .body(body);
+                let mut response = send_with_internal_token(
+                    request,
+                    &self.internal_token,
+                    self.internal_token_previous.as_deref(),
+                )
+                .await
+                .map_err(reqwest::Error::without_url)?;
                 if response.status() != reqwest::StatusCode::ACCEPTED {
                     return Err(SinkHttpStatus(response.status()).into());
                 }
@@ -723,7 +727,14 @@ impl Worker {
                 storage::put_once(&self.store, &key, body, kind).await
             }
             Sink::Http { url } => {
-                deliver_http(self.sink_http.post(url).headers(headers), id, kind, body).await
+                deliver_http(
+                    self.sink_http.post(url).headers(headers),
+                    id,
+                    kind,
+                    body,
+                    None,
+                )
+                .await
             }
             Sink::Inbox { name } => {
                 let base = self
@@ -733,9 +744,18 @@ impl Worker {
                 let request = self
                     .http
                     .post(format!("{base}/_inbox/{name}"))
-                    .bearer_auth(&self.internal_token)
                     .headers(headers);
-                deliver_http(request, id, kind, body).await
+                deliver_http(
+                    request,
+                    id,
+                    kind,
+                    body,
+                    Some((
+                        &self.internal_token,
+                        self.internal_token_previous.as_deref(),
+                    )),
+                )
+                .await
             }
         }
     }
@@ -774,15 +794,18 @@ async fn deliver_http(
     id: &str,
     kind: &str,
     body: Bytes,
+    credentials: Option<(&str, Option<&str>)>,
 ) -> Result<()> {
-    let mut response = request
+    let request = request
         .header("content-type", kind)
         .header("idempotency-key", id)
         .timeout(Duration::from_secs(15))
-        .body(body)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+        .body(body);
+    let mut response = match credentials {
+        Some((token, previous)) => send_with_internal_token(request, token, previous).await,
+        None => request.send().await,
+    }
+    .map_err(reqwest::Error::without_url)?;
     if !response.status().is_success() {
         return Err(SinkHttpStatus(response.status()).into());
     }
@@ -947,6 +970,7 @@ mod tests {
             runtime: Arc::new(RuntimeEnv::default()),
             ingest_url: None,
             internal_token: "test-only".into(),
+            internal_token_previous: None,
         };
         let work = Work {
             stream: "source".into(),
@@ -1034,6 +1058,7 @@ mod tests {
             runtime: Arc::new(RuntimeEnv::default()),
             ingest_url: None,
             internal_token: "test-only".into(),
+            internal_token_previous: None,
         };
         let work = Work {
             stream: "source".into(),

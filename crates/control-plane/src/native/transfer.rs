@@ -15,10 +15,15 @@ use super::tls::InternalTlsConfig;
 pub(super) struct PeerTransport {
     http: reqwest::Client,
     token: String,
+    previous_token: Option<String>,
 }
 
 impl PeerTransport {
-    pub(super) fn new(token: String, tls: Option<&InternalTlsConfig>) -> Result<Self> {
+    pub(super) fn new(
+        token: String,
+        previous_token: Option<String>,
+        tls: Option<&InternalTlsConfig>,
+    ) -> Result<Self> {
         let mut b = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_millis(600))
@@ -34,14 +39,16 @@ impl PeerTransport {
         Ok(Self {
             http: b.build()?,
             token,
+            previous_token,
         })
     }
 
     fn post(&self, url: String, ms: u64) -> reqwest::RequestBuilder {
-        self.http
-            .post(url)
-            .bearer_auth(&self.token)
-            .timeout(Duration::from_millis(ms))
+        self.http.post(url).timeout(Duration::from_millis(ms))
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+        crate::send_with_internal_token(request, &self.token, self.previous_token.as_deref()).await
     }
 
     async fn post_json<Q: Serialize, R: DeserializeOwned>(
@@ -53,9 +60,7 @@ impl PeerTransport {
     ) -> Result<R> {
         let base = base.trim_end_matches('/');
         Ok(self
-            .post(format!("{base}{p}"), ms)
-            .json(req)
-            .send()
+            .send(self.post(format!("{base}{p}"), ms).json(req))
             .await?
             .error_for_status()?
             .json()
@@ -98,7 +103,7 @@ impl PeerTransport {
         } else {
             b.body(json)
         };
-        Ok(b.send().await?.error_for_status()?.json().await?)
+        Ok(self.send(b).await?.error_for_status()?.json().await?)
     }
 
     pub(super) async fn send_snapshot_chunk(
@@ -129,8 +134,8 @@ impl PeerTransport {
             self.post(format!("{base}/_meta/snapshot"), 15_000),
             |b, (k, v)| b.header(k, v),
         );
-        Ok(b.body(req.data)
-            .send()
+        Ok(self
+            .send(b.body(req.data))
             .await?
             .error_for_status()?
             .json()
@@ -143,13 +148,12 @@ impl PeerTransport {
         body: Bytes,
     ) -> Result<(StatusCode, Option<String>, Bytes)> {
         let leader = leader.trim_end_matches('/');
-        let resp = self
+        let req = self
             .post(format!("{leader}/_control"), 65_000)
             .header("content-type", "application/json")
             .header(HEADER_FORWARDED, "1")
-            .body(body)
-            .send()
-            .await?;
+            .body(body);
+        let resp = self.send(req).await?;
         let st =
             StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
         let hint = resp

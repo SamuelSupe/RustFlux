@@ -913,7 +913,9 @@ impl RaftCore {
         for (_, id) in self.pending_proposals.drain(..) {
             out.push(RaftAction::Reply(
                 id,
-                CoreReply::ProposalErr(NativeError::NotLeader(l.clone())),
+                CoreReply::ProposalErr(NativeError::Unavailable(anyhow!(
+                    "outcome of an appended proposal could not be confirmed"
+                ))),
             ));
         }
         for (id, _, _, _) in self.read_barriers.drain(..) {
@@ -925,7 +927,9 @@ impl RaftCore {
         if let Some((id, _, _, _)) = self.active_transfer.take() {
             out.push(RaftAction::Reply(
                 id,
-                CoreReply::Transfer(Err(NativeError::NotLeader(l.clone()))),
+                CoreReply::Transfer(Err(NativeError::Unavailable(anyhow!(
+                    "outcome of the leadership transfer could not be confirmed"
+                )))),
             ));
         }
     }
@@ -2188,7 +2192,9 @@ impl RaftCore {
 
     fn maybe_snapshot(&mut self, cx: &mut Ctx<'_>, manual: bool) {
         let due = if manual {
-            self.last_applied > self.mem_log.snapshot_index()
+            // The apply queue captures the snapshot after all committed entries already
+            // dispatched to it, even when their Applied event has not reached Raft yet.
+            self.pending_applied_dispatch > self.mem_log.snapshot_index()
         } else {
             self.last_applied
                 .saturating_sub(self.mem_log.snapshot_index())

@@ -1519,6 +1519,44 @@ fn prop_b8_conf_change_batch_isolation_and_self_removal() {
 }
 
 #[test]
+fn manual_snapshot_includes_a_commit_awaiting_its_applied_event() {
+    let (mut core, mut actions) = make_unit(1, unit_voters(1), 1);
+    core.step(
+        &mut actions,
+        1001,
+        0,
+        CoreInput::ProposeConfChange(
+            7,
+            ConfChange::AddLearner {
+                node_id: 2,
+                url: "http://n2:8080".into(),
+            },
+            1001,
+        ),
+    );
+    core.step(&mut actions, 1001, 0, CoreInput::ManualSnapshot);
+    assert!(actions.is_empty());
+
+    core.step(
+        &mut actions,
+        1002,
+        0,
+        CoreInput::LocalWalFlushed(1, 1, 1002),
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, RaftAction::ApplyCommitted(1, 1, _, _)))
+    );
+    core.step(&mut actions, 1002, 0, CoreInput::ManualSnapshot);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, RaftAction::TriggerSnapshot(_)))
+    );
+}
+
+#[test]
 fn prop_b9_memlog_local_snapshot_preserves_unflushed_tail() {
     let mut rng = SimRng::new(0xB909);
     for _ in 0..150 {

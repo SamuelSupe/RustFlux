@@ -124,7 +124,8 @@ async fn main() -> Result<()> {
     blocked_urls.push(local.clone());
     blocked_urls.extend(meta_peers.values().cloned());
     let blocked_authorities = Arc::new(ssrf::authorities(&blocked_urls));
-    let mut client = Client::new(http.clone(), urls, internal.clone());
+    let mut client = Client::new(http.clone(), urls, internal.clone())
+        .with_previous_token(internal_prev.clone());
     let store = if role == Role::Console {
         if env::var_os("RUSTFLUX_S3_BUCKET").is_some() {
             Some(storage::from_env(false)?)
@@ -156,6 +157,7 @@ async fn main() -> Result<()> {
             &local,
             &meta_peers,
             &internal,
+            internal_prev.as_deref(),
             temporary_meta.as_ref().map(|dir| dir.path()),
             internal_tls.clone(),
         )
@@ -202,8 +204,14 @@ async fn main() -> Result<()> {
         let admin = secret("RUSTFLUX_ADMIN_TOKEN")?;
         let admin_prev = optional_secret("RUSTFLUX_ADMIN_TOKEN_PREVIOUS")?;
         ensure!(
-            token != admin && token != internal && admin != internal,
-            "ingest, admin and internal tokens must differ"
+            distinct_role_tokens(
+                Some(&token),
+                &admin,
+                admin_prev.as_deref(),
+                &internal,
+                internal_prev.as_deref()
+            ),
+            "ingest, admin and internal tokens must differ, including previous tokens"
         );
         let api_store = store
             .clone()
@@ -229,7 +237,16 @@ async fn main() -> Result<()> {
     } else if role == Role::Console {
         let admin = secret("RUSTFLUX_ADMIN_TOKEN")?;
         let admin_prev = optional_secret("RUSTFLUX_ADMIN_TOKEN_PREVIOUS")?;
-        ensure!(admin != internal, "admin and internal tokens must differ");
+        ensure!(
+            distinct_role_tokens(
+                None,
+                &admin,
+                admin_prev.as_deref(),
+                &internal,
+                internal_prev.as_deref()
+            ),
+            "admin and internal tokens must differ, including previous tokens"
+        );
         router = router
             .route("/", get(|| async { Redirect::temporary("/console/") }))
             .merge(api::management_router(
@@ -289,6 +306,7 @@ async fn main() -> Result<()> {
             runtime,
             ingest_url,
             internal_token: internal,
+            internal_token_previous: internal_prev,
         };
         for (lane, enabled, slots) in [
             (Lane::Raw, matches!(role, Role::All | Role::Raw), 8),
@@ -558,6 +576,7 @@ async fn open_control(
     local: &str,
     meta_peers: &BTreeMap<u64, String>,
     internal_token: &str,
+    internal_previous: Option<&str>,
     temporary_meta: Option<&Path>,
     tls: Option<InternalTlsConfig>,
 ) -> Result<(Control, String)> {
@@ -661,6 +680,7 @@ async fn open_control(
         follower_reads,
         data_dir,
         internal_token: internal_token.to_owned(),
+        internal_token_previous: internal_previous.map(str::to_owned),
         snapshot_logs,
         tls,
     })
@@ -683,6 +703,21 @@ fn optional_secret(name: &str) -> Result<Option<String>> {
     }
     validate_secret(name, &value)?;
     Ok(Some(value))
+}
+
+fn distinct_role_tokens(
+    ingest: Option<&str>,
+    admin: &str,
+    admin_previous: Option<&str>,
+    internal: &str,
+    internal_previous: Option<&str>,
+) -> bool {
+    let internal_tokens = [Some(internal), internal_previous];
+    ![ingest, Some(admin), admin_previous]
+        .into_iter()
+        .flatten()
+        .any(|token| internal_tokens.contains(&Some(token)))
+        && ingest.is_none_or(|token| token != admin && Some(token) != admin_previous)
 }
 
 fn validate_secret(name: &str, value: &str) -> Result<()> {
@@ -844,6 +879,7 @@ mod tests {
                 follower_reads: false,
                 data_dir: dir.path().to_path_buf(),
                 internal_token: token.into(),
+                internal_token_previous: None,
                 snapshot_logs: DEFAULT_SNAPSHOT_LOGS,
                 tls: Some(tls.clone()),
             })

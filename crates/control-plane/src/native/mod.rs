@@ -55,6 +55,7 @@ pub struct NativeOptions {
     pub follower_reads: bool,
     pub data_dir: PathBuf,
     pub internal_token: String,
+    pub internal_token_previous: Option<String>,
     pub snapshot_logs: u64,
     pub tls: Option<InternalTlsConfig>,
 }
@@ -70,6 +71,7 @@ impl NativeOptions {
             follower_reads: false,
             data_dir,
             internal_token,
+            internal_token_previous: None,
             snapshot_logs: DEFAULT_SNAPSHOT_LOGS,
             tls: None,
         }
@@ -601,7 +603,7 @@ impl NativeControl {
         }
     }
 
-    async fn proxy_to_leader(&self, leader: &str, body: Bytes) -> Option<Response> {
+    async fn proxy_to_leader(&self, leader: &str, body: Bytes) -> Response {
         match self.handle.transport.proxy_control(leader, body).await {
             Ok((status, hint, body)) => {
                 let mut r =
@@ -609,11 +611,17 @@ impl NativeControl {
                 if let Ok(v) = HeaderValue::from_str(hint.as_deref().unwrap_or(leader)) {
                     r.headers_mut().insert(HEADER_LEADER, v);
                 }
-                Some(r)
+                r
             }
             Err(e) => {
                 tracing::debug!(%e, %leader, "standby proxy failed");
-                None
+                if e.downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_connect)
+                {
+                    unavailable_with_hint(Some(leader))
+                } else {
+                    StatusCode::BAD_GATEWAY.into_response()
+                }
             }
         }
     }
@@ -650,15 +658,15 @@ impl NativeControl {
             if !fwd
                 && let Some(l) = hint.as_deref()
                 && l != self_url.as_ref()
-                && let Some(r) = self.proxy_to_leader(l, body).await
             {
-                return r;
+                return self.proxy_to_leader(l, body).await;
             }
             return unavailable_with_hint(hint.as_deref());
         }
         let Ok(req) = serde_json::from_slice::<Request>(&body) else {
             return StatusCode::BAD_REQUEST.into_response();
         };
+        let changes_state = req.changes_state();
         match self.request(req).await {
             Ok(reply) => {
                 let mut r = Json(reply).into_response();
@@ -668,6 +676,10 @@ impl NativeControl {
                 r
             }
             Err(err) => {
+                if changes_state && !not_leader(&err) {
+                    tracing::debug!(%err, "native control outcome could not be confirmed");
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
                 let hint = err
                     .downcast_ref::<NativeError>()
                     .and_then(|e| match e {
@@ -678,9 +690,8 @@ impl NativeControl {
                 if !fwd
                     && let Some(l) = hint.as_deref()
                     && l != self_url.as_ref()
-                    && let Some(r) = self.proxy_to_leader(l, body).await
                 {
-                    return r;
+                    return self.proxy_to_leader(l, body).await;
                 }
                 tracing::debug!(%err, "native control unavailable");
                 unavailable_with_hint(hint.as_deref())
@@ -769,6 +780,13 @@ impl NativeControl {
             .pending_manifest(stream)
             .cloned())
     }
+}
+
+pub(super) fn not_leader(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<NativeError>(),
+        Some(NativeError::NotLeader(_))
+    )
 }
 
 fn unavailable_with_hint(leader: Option<&str>) -> Response {
@@ -974,6 +992,7 @@ mod tests {
                 follower_reads: fr,
                 data_dir: self.dir.clone(),
                 internal_token: tok.to_owned(),
+                internal_token_previous: None,
                 snapshot_logs: snap,
                 tls: None,
             })
@@ -1731,6 +1750,7 @@ mod tests {
             follower_reads: false,
             data_dir: dir.clone(),
             internal_token: "ce17-test-token-123456".into(),
+            internal_token_previous: None,
             snapshot_logs: DEFAULT_SNAPSHOT_LOGS,
             tls: None,
         })
