@@ -11,7 +11,7 @@ Use the ingest bearer token for public writes and the admin bearer token for con
 | `GET /v1/overview` | Read cluster version, restore/storage flags, metadata backend status (PostgreSQL or Native Raft with per-peer telemetry), worker demand, warm pool capacity, and all stream statuses. |
 | `GET /v1/cluster` | Read detailed coordination cluster status including quorum health, per-peer replication lag, lease remaining time, and metadata disk usage. |
 | `POST /v1/cluster/transfer-leader` | (Native) Gracefully transfer Raft leadership via `TimeoutNow` to optional `{"target_node_id":2}` or the most up-to-date healthy voter. |
-| `POST /v1/cluster/snapshot` | (Native) Trigger an immediate non-blocking snapshot and local WAL compaction on the active leader. |
+| `POST /v1/cluster/snapshot` | (Native) Request a snapshot and local WAL compaction on the active leader. Returns the completed snapshot's index, term, and size. Concurrent requests can share a snapshot. |
 | `POST /v1/cluster/members` | (Native) Apply a single-server Raft membership change (`add_learner`, `promote_voter`, `demote_learner`, `remove_node`, or `update_peer_url`). |
 | `GET /v1/streams` | List all configured streams and their current status snapshots. |
 | `GET /v1/pipelines/{id}` | Read the active pipeline configuration and revision for a stream. |
@@ -29,6 +29,8 @@ Use the ingest bearer token for public writes and the admin bearer token for con
 | `POST /v1/streams/{id}/restore` | In restore mode, import a final suspension manifest using its `epoch` and `sha256` byte array. |
 
 `GET /v1/overview` returns an `ETag` that clients can send in `If-None-Match` to receive `304` for an unchanged response. Send `Cache-Control: no-cache` to refresh the HTTP handler's snapshot before comparing the tag. Management APIs require the admin token, including when called from a separately hosted console.
+
+If a native cluster operation returns `503` or loses its response, check the leader, membership, or snapshot index with `GET /v1/cluster` before retrying. See [native coordination operations](operations.md#native-coordination) for the membership and recovery procedures.
 
 ## Intake and delivery guarantees
 
