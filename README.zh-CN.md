@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · [英文运维指南](docs/operations.md) · [版本发布](https://github.com/SamuelSupe/RustFlux/releases)
 
-RustFlux 接收 HTTP 批量数据，将 WAL 写入 S3 兼容对象存储。原始投递和 DataFusion SQL 计算分别消费同一份 WAL。控制面可使用 PostgreSQL，或使用内置的原生元数据后端（预览）。
+RustFlux 接收 HTTP 批量数据，将 WAL 写入 S3 兼容对象存储。原始投递和 DataFusion SQL 计算分别消费同一份 WAL。控制面可使用 PostgreSQL，或使用内置自研的原生 Raft 协调服务。
 
 ## 在 OrbStack 中运行
 
@@ -45,11 +45,11 @@ curl --fail-with-body \
 
 结果分别写入 S3 根前缀下的 `sink/raw/logs/` 和 `sink/aggregates/logs/`。本地直连用 h2c 或 HTTP/1.1，公网部署由网关终止 TLS 并对外提供 HTTP/2。
 
-## 原生元数据后端（预览）
+## 原生 Raft 协调服务
 
-`all` 模式在配置了 `RUSTFLUX_POSTGRES_URL` 时继续使用 PostgreSQL。未配置数据库时，`all` 默认将元数据写入本地 `.rustflux/meta`，可用 `RUSTFLUX_META_DIR` 指定目录。以显式的 `RUSTFLUX_META_BACKEND=native` 运行新实例时，请使用独立的元数据目录和 S3 根前缀。仅在本地临时验证时使用 `RUSTFLUX_STORAGE=memory`，该模式的对象和元数据随进程重启清空。
+`all` 模式在配置了 `RUSTFLUX_POSTGRES_URL` 时继续使用 PostgreSQL。未配置数据库时，`all` 默认将元数据写入本地 `.rustflux/meta`，可用 `RUSTFLUX_META_DIR` 指定目录。以显式的 `RUSTFLUX_META_BACKEND=native` 运行新实例时，请使用独立的 v2 元数据目录和 S3 根前缀。仅在本地临时验证时使用 `RUSTFLUX_STORAGE=memory`，该模式的对象和元数据随进程重启清空。
 
-三个 `control` 副本通过固定成员列表和各自的 PVC 复制元数据。单独运行一个原生 `control` 副本需要设置 `RUSTFLUX_META_SINGLE_NODE=1`。参见[部署、故障恢复和后端迁移说明](docs/operations.md#native-metadata-preview)。
+原生协调服务基于确定性仿真验证的 Raft 引擎构建，采用 v2 CRC32C 分段 WAL、无停顿两阶段 Zstd 快照（内嵌成员配置）、流水线复制、断点续传快照、可选 Follower 线性一致读（`RUSTFLUX_META_FOLLOWER_READS=1`）、`TimeoutNow` 零中断优雅切主、单节点动态成员变更（`Learner` → `Voter` 在线扩缩容）、节点间 mTLS（`RUSTFLUX_INTERNAL_TLS_*`）与双令牌平滑轮换（`RUSTFLUX_INTERNAL_TOKEN_PREVIOUS`），并配套 `rustflux meta inspect|verify|force-new-cluster` 离线诊断与容灾工具及管理台 `/console/cluster` 视图。单独运行一个原生 `control` 副本需设置 `RUSTFLUX_META_SINGLE_NODE=1`。参见[部署、动态扩缩容、故障恢复和后端迁移说明](docs/operations.md#native-coordination)。
 
 ## PostgreSQL 提交与故障切换
 
@@ -89,7 +89,11 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS rustflux_stream_operations_idx
 
 | 接口 | 契约 |
 | --- | --- |
-| `GET /v1/overview` | 返回版本、恢复模式状态、元数据后端（PG 或 Native 共识信息）、双路及 Warm Pool 槽位需求与全部 Stream 状态。 |
+| `GET /v1/overview` | 返回版本、恢复模式状态、元数据后端（PG 或 Native 共识与每节点复制详情）、双路及 Warm Pool 槽位需求与全部 Stream 状态。 |
+| `GET /v1/cluster` | 返回控制面集群拓扑、法定人数健康度、每节点复制滞后、租约剩余时间及本地元数据盘占用。 |
+| `POST /v1/cluster/transfer-leader` | （Native）通过 Raft `TimeoutNow` 将 Leader 平滑转移给指定或最优 Voter 节点。 |
+| `POST /v1/cluster/snapshot` | （Native）立即触发无停顿快照与本地 WAL 压缩。 |
+| `POST /v1/cluster/members` | （Native）提交单节点成员变更（`add_learner`、`promote_voter`、`demote_learner`、`remove_node`、`update_peer_url`）。 |
 | `GET /v1/streams` | 列出集群内全部 Stream 的实时状态摘要。 |
 | `GET /v1/pipelines/{id}` | 读取指定 Stream 当前生效的 Pipeline 配置与修订号。 |
 | `POST /v1/pipelines/{id}/validate` | 无副作用校验 Pipeline 结构、Sink 安全规则、Arrow Schema 与 SQL / DQL 编译（返回生成的 `compiled_sql`）。 |

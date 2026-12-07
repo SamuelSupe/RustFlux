@@ -756,15 +756,93 @@ pub enum MetadataBackend {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NativePeerStatus {
+    pub node_id: u64,
+    pub url: String,
+    pub member_role: crate::native::protocol::MemberRole,
+    pub is_self: bool,
+    pub is_leader: bool,
+    pub match_index: u64,
+    pub next_index: u64,
+    pub replication_lag: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ack_ms: Option<u64>,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_progress_pct: Option<u8>,
+    pub healthy: bool,
+    #[serde(default)]
+    pub rpc_errors: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct NativeClusterInfo {
+    #[serde(default)]
+    pub cluster_id: String,
     pub node_id: u64,
     pub role: String,
     pub term: u64,
     pub leader_id: Option<u64>,
     pub leader_url: Option<String>,
     pub peer_count: usize,
+    #[serde(default)]
+    pub voter_count: usize,
+    #[serde(default)]
+    pub learner_count: usize,
+    #[serde(default)]
+    pub quorum_size: usize,
+    #[serde(default)]
+    pub healthy_voters: usize,
+    #[serde(default)]
+    pub commit_index: u64,
+    #[serde(default)]
+    pub last_log_index: u64,
     pub last_applied: u64,
     pub snapshot_index: u64,
+    #[serde(default)]
+    pub config_index: u64,
+    #[serde(default)]
+    pub lease_remaining_ms: u64,
+    #[serde(default)]
+    pub wal_disk_bytes: u64,
+    #[serde(default)]
+    pub snapshot_disk_bytes: u64,
+    #[serde(default)]
+    pub pending_proposals: usize,
+    #[serde(default)]
+    pub peers: Vec<NativePeerStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClusterOpError {
+    pub status: u16,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClusterStatusView {
+    pub backend: MetadataBackend,
+    pub clock_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeClusterInfo>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClusterTransferResult {
+    pub previous_leader_id: u64,
+    pub new_leader_id: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClusterSnapshotResult {
+    pub last_included_index: u64,
+    pub last_included_term: u64,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ClusterMembershipResult {
+    pub membership: crate::native::protocol::Membership,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -798,5 +876,29 @@ impl Serialize for SharedOverview {
 impl<'de> Deserialize<'de> for SharedOverview {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         ClusterOverview::deserialize(deserializer).map(|v| Self(std::sync::Arc::new(v)))
+    }
+}
+
+/// Arc-backed handle for `ClusterStatusView` enabling O(1) zero-clone cluster status reads.
+#[derive(Clone, Debug)]
+pub struct SharedClusterStatus(pub std::sync::Arc<ClusterStatusView>);
+
+impl std::ops::Deref for SharedClusterStatus {
+    type Target = ClusterStatusView;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Serialize for SharedClusterStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedClusterStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        ClusterStatusView::deserialize(deserializer).map(|v| Self(std::sync::Arc::new(v)))
     }
 }

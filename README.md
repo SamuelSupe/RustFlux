@@ -15,7 +15,7 @@ flowchart LR
     Ingest -->|Conditional PUT| WAL["S3 · WAL and checkpoints"]
     Ingest -->|Commit sequence and receipt| Control["Control API"]
     Control <-->|Transactions| PG["PostgreSQL · metadata and cursors"]
-    Control <-->|Local disk or replicated log| Native["Native metadata · preview"]
+    Control <-->|CRC32C WAL & Raft quorum| Native["Native coordination · Raft"]
     Control -.->|Leases| Raw["Raw worker"]
     Control -.->|Leases| SQL["DataFusion worker"]
     WAL -->|Range GET| Raw
@@ -31,7 +31,7 @@ flowchart LR
 | Independent delivery | Raw and compute lanes advance their own cursors. Both can write to S3, HTTP, or the built-in persistent Inbox. Raw delivery can also relay to another stream. |
 | Streaming compute | Per-batch SQL and [real-time DQL](docs/reference.md#real-time-dql), processing-time and explicit-watermark tumbling windows, incremental aggregation, named inputs, and bounded joins across shards. |
 | Recovery and scaling | Renewable leases, retry or quarantine for SQL failures, rerouting of supported pending deliveries, and worker scale-to-zero with KEDA. |
-| Management console | Built-in bilingual (EN / 中文) web UI at `/console` (in `all` mode or via the dedicated `rustflux console` role) for pipeline editing, SQL/DQL validation, monitoring, recovery, rerouting, and manifest restore. |
+| Management console | Built-in bilingual (EN / 中文) web UI at `/console` (in `all` mode or via the dedicated `rustflux console` role) for pipeline editing, SQL/DQL validation, monitoring, native cluster coordination, recovery, rerouting, and manifest restore. |
 
 A `202 Accepted` requires the WAL write and a durable metadata commit. Retry uncertain requests with the original `X-Idempotency-Key`. Within the one-hour receipt window, the same request returns the original receipt and changed data returns `409 Conflict`. External HTTP receivers need persistent deduplication for single-visible delivery.
 
@@ -77,7 +77,7 @@ curl --fail-with-body \
 
 On a fresh stream, the receipt covers sequences **1–2**. After the raw and compute cursors both reach **2**, the bucket contains the original records under `dev/sink/raw/logs/` and a result equivalent to `{"events":2,"total":18}` under `dev/sink/aggregates/logs/`. Resending the batch with `demo-001` returns the same receipt during its retention window.
 
-To try native metadata with the same S3 setup, select `RUSTFLUX_META_BACKEND=native`, set `RUSTFLUX_META_DIR` to a dedicated writable directory, and use a fresh S3 root. Existing `all` deployments with `RUSTFLUX_POSTGRES_URL` still use PostgreSQL by default. See the [native deployment and migration guide](docs/operations.md#native-metadata-preview) before moving an existing stream.
+To run with the built-in native Raft coordination backend on the same S3 setup, select `RUSTFLUX_META_BACKEND=native`, set `RUSTFLUX_META_DIR` to a dedicated writable directory, and use a fresh S3 root. Existing `all` deployments with `RUSTFLUX_POSTGRES_URL` still use PostgreSQL by default. See the [native coordination deployment and operations guide](docs/operations.md#native-coordination) for dynamic membership, graceful leader transfer, inter-node mTLS, and migration.
 
 ## Management console
 

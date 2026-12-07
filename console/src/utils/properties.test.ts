@@ -5,8 +5,8 @@ import {
   appendTelemetryPoint, buildPayloadFromEditor, bytesToHex, COMMON_ARROW_TYPES,
   computeIngestRate, editorStateFromPayload, fixDqlSourcePrefix, formatBytes,
   formatDurationMs, formatRate, initialEditorState, isDqlSourceValidForStream,
-  isValidStreamName, needsDqlBackticks, parseSchemaToRows, parseSha256Input,
-  rowsToArrowSchema, windowBudgetUtilization, type EditorState, type TelemetryPoint,
+  isValidStreamName, needsDqlBackticks, parsePositiveNodeId, parseSchemaToRows, parseSha256Input,
+  rowsToArrowSchema, validatePeerEndpoint, windowBudgetUtilization, type EditorState, type TelemetryPoint,
 } from './core';
 
 /** Deterministic seeded xorshift32 PRNG for reproducible property tests. */
@@ -271,5 +271,33 @@ describe('Property Tests — Bug-to-Property & Implicit Invariants', () => {
     expect(isValidStreamName('a\\b')).toBe(false);
     expect(isValidStreamName('a b')).toBe(false);
     expect(isValidStreamName('a\0b')).toBe(false);
+  });
+
+  it('P-F8 (CE-12 / Invariant I20): parsePositiveNodeId & validatePeerEndpoint match Rust backend rules (300 trials)', () => {
+    const rng = makeRng(0xF808);
+    for (let i = 0; i < 150; i++) {
+      const id = rng.int(1, 10_000_000);
+      expect(parsePositiveNodeId(String(id))).toBe(id);
+      expect(parsePositiveNodeId(`  ${id}  `)).toBe(id);
+      expect(parsePositiveNodeId(`0${id}`)).toBeNull();
+    }
+    for (const bad of ['', '0', '-1', '1.5', '1e3', '9007199254740993', 'abc']) {
+      expect(parsePositiveNodeId(bad)).toBeNull();
+    }
+    for (let i = 0; i < 150; i++) {
+      const proto = rng.bool() ? 'http' : 'https';
+      const port = rng.int(1024, 65535);
+      const host = rng.bool() ? `node-${i}.internal` : '[::1]';
+      const origin = `${proto}://${host}:${port}`;
+      expect(validatePeerEndpoint(origin)).toBe(origin);
+      expect(validatePeerEndpoint(`${origin}/`)).toBe(origin);
+      expect(validatePeerEndpoint(`${proto}://user:pass@${host}:${port}`)).toBeNull();
+      expect(validatePeerEndpoint(`${proto}://${host}:${port}/extra`)).toBeNull();
+      expect(validatePeerEndpoint(`${proto}://${host}:${port}?k=v`)).toBeNull();
+      expect(validatePeerEndpoint(`${proto}://${host}:${port}#hash`)).toBeNull();
+    }
+    for (const bad of ['', 'ftp://127.0.0.1:8080', 'http://127.0.0.1:99999', 'http://:8080', 'http://a b:8080']) {
+      expect(validatePeerEndpoint(bad)).toBeNull();
+    }
   });
 });

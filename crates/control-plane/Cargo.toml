@@ -7,7 +7,10 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+crc32c.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -18,5 +21,4 @@ wal-format = { path = "../wal-format" }
 
 tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14", features = ["native-certs", "ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"

@@ -136,7 +136,18 @@ export function OverviewPage() {
           )}
         </Card>
 
-        <Card title={t('overview.metadataCard')} icon={<Database className="h-4 w-4 text-ember-400" />}>
+        <Card
+          title={t('overview.metadataCard')}
+          icon={<Database className="h-4 w-4 text-ember-400" />}
+          right={
+            overview.native && (
+              <Link to="/cluster" className={BTN_SECONDARY}>
+                {t('overview.manageCluster')}
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            )
+          }
+        >
           <div className="divide-y divide-border-subtle">
             <Kv label={t('overview.backendType')} value={<span className="uppercase text-ember-300">{overview.backend}</span>} mono />
             <Kv label={t('overview.controlClock')} value={formatTimestamp(overview.clock_ms)} mono />
@@ -152,8 +163,22 @@ export function OverviewPage() {
             {overview.native && (
               <>
                 <Kv label={t('overview.nativeNode')} value={`#${overview.native.node_id} · ${overview.native.role}`} mono />
+                <Kv
+                  label={t('overview.nativeQuorum')}
+                  value={
+                    <span className={overview.native.healthy_voters >= overview.native.quorum_size ? 'text-jade-400' : 'text-crimson-400'}>
+                      {overview.native.healthy_voters}/{overview.native.voter_count} voters (quorum {overview.native.quorum_size})
+                    </span>
+                  }
+                  mono
+                />
                 <Kv label={t('overview.nativeTerm')} value={`term ${overview.native.term} / ${overview.native.peer_count} peers`} mono />
                 <Kv label={t('overview.nativeApplied')} value={`${overview.native.last_applied} / ${overview.native.snapshot_index}`} mono />
+                <Kv
+                  label={t('overview.nativeDisk')}
+                  value={`${formatBytes(overview.native.wal_disk_bytes)} / ${formatBytes(overview.native.snapshot_disk_bytes)}`}
+                  mono
+                />
               </>
             )}
           </div>

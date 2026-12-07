@@ -364,3 +364,34 @@ export const PIPELINE_TEMPLATES: { id: string; labelKey: string; streamName: str
     payload: { shards: 2, parallelism: 2, raw: { type: 'inbox', name: 'audit' }, compute: null },
   },
 ];
+
+/** Matches Rust `NodeId` (> 0 safe integer without leading zeros or precision loss). */
+export function parsePositiveNodeId(raw: string): number | null {
+  const s = raw.trim();
+  if (!/^[1-9]\d*$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n > 0 && String(n) === s ? n : null;
+}
+
+/** Matches Rust `validate_peer_endpoint`: origin-only http(s) endpoint without credentials/path/query/fragment. */
+export function validatePeerEndpoint(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+  try {
+    const u = new URL(trimmed);
+    if (
+      (u.protocol !== 'http:' && u.protocol !== 'https:') ||
+      !u.hostname ||
+      u.username !== '' ||
+      u.password !== '' ||
+      (u.pathname !== '' && u.pathname !== '/') ||
+      u.search !== '' ||
+      u.hash !== ''
+    ) {
+      return null;
+    }
+    return u.origin;
+  } catch {
+    return null;
+  }
+}

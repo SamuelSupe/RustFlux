@@ -308,8 +308,10 @@ pub(crate) fn is_safe_rel_path(rel: &str) -> bool {
 }
 
 pub(crate) fn is_spa_route(rel: &str) -> bool {
-    matches!(rel, "streams" | "pipelines" | "failures" | "restore")
-        || rel.starts_with("streams/")
+    matches!(
+        rel,
+        "cluster" | "streams" | "pipelines" | "failures" | "restore"
+    ) || rel.starts_with("streams/")
         || rel.starts_with("pipelines/")
 }
 

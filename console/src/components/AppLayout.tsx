@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import {
   Activity, AlertTriangle, ArchiveRestore, Globe, Layers,
-  LogOut, Menu, RefreshCw, ShieldAlert, X,
+  LogOut, Menu, Network, RefreshCw, ShieldAlert, X,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { useAuth, useOverview, type RefreshIntervalMs } from '../state';
@@ -38,11 +38,15 @@ export function AppLayout() {
     ? overview.streams.reduce((sum, s) => sum + s.compute_failures.length + s.delivery_failures.length + s.compute_blocked.length + s.isolated_compute_count, 0)
     : 0;
 
+  const nativeDegraded = Boolean(overview?.native && overview.native.healthy_voters < overview.native.quorum_size);
   const navItems = [
-    { to: '/', label: t('nav.overview'), icon: Activity, end: true, badge: 0 },
-    { to: '/streams', label: t('nav.streams'), icon: Layers, end: false, badge: overview?.streams.length ?? 0 },
+    { to: '/', label: t('nav.overview'), icon: Activity, end: true, badge: 0, alert: false },
+    ...(overview?.backend === 'native'
+      ? [{ to: '/cluster', label: t('nav.cluster'), icon: Network, end: false, badge: overview.native?.peer_count ?? 0, alert: nativeDegraded }]
+      : []),
+    { to: '/streams', label: t('nav.streams'), icon: Layers, end: false, badge: overview?.streams.length ?? 0, alert: false },
     { to: '/failures', label: t('nav.failures'), icon: AlertTriangle, end: false, badge: issueCount, alert: issueCount > 0 },
-    { to: '/restore', label: t('nav.restore'), icon: ArchiveRestore, end: false, badge: 0 },
+    { to: '/restore', label: t('nav.restore'), icon: ArchiveRestore, end: false, badge: 0, alert: false },
   ];
 
   const sidebarBody = (

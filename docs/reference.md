@@ -8,7 +8,11 @@ Use the ingest bearer token for public writes and the admin bearer token for con
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /v1/overview` | Read cluster version, restore/storage flags, metadata backend status (PostgreSQL or Native Raft), worker demand, warm pool capacity, and all stream statuses. |
+| `GET /v1/overview` | Read cluster version, restore/storage flags, metadata backend status (PostgreSQL or Native Raft with per-peer telemetry), worker demand, warm pool capacity, and all stream statuses. |
+| `GET /v1/cluster` | Read detailed coordination cluster status including quorum health, per-peer replication lag, lease remaining time, and metadata disk usage. |
+| `POST /v1/cluster/transfer-leader` | (Native) Gracefully transfer Raft leadership via `TimeoutNow` to optional `{"target_node_id":2}` or the most up-to-date healthy voter. |
+| `POST /v1/cluster/snapshot` | (Native) Trigger an immediate non-blocking snapshot and local WAL compaction on the active leader. |
+| `POST /v1/cluster/members` | (Native) Apply a single-server Raft membership change (`add_learner`, `promote_voter`, `demote_learner`, `remove_node`, or `update_peer_url`). |
 | `GET /v1/streams` | List all configured streams and their current status snapshots. |
 | `GET /v1/pipelines/{id}` | Read the active pipeline configuration and revision for a stream. |
 | `POST /v1/pipelines/{id}/validate` | Validate a SQL or DQL pipeline configuration (shape, sinks, Arrow schemas, DataFusion plan) without mutating state; returns `compiled_sql` when compute is enabled. |

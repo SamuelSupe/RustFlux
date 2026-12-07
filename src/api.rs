@@ -11,8 +11,9 @@ use axum::{
 };
 use bytes::Bytes;
 use control_plane::{
-    Client, Command, ComputeRecovery, DeliveryReroute, Lane, Problem, RESTORE_CHUNK_BYTES, Reply,
-    Request as ControlRequest, ResponseBody, RestoreSource, SharedOverview, Sink,
+    Client, ClusterOpError, Command, ComputeRecovery, ConfChange, DeliveryReroute, Lane, Problem,
+    RESTORE_CHUNK_BYTES, Reply, Request as ControlRequest, ResponseBody, RestoreSource,
+    SharedOverview, Sink,
 };
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::{TryStreamExt, stream};
@@ -58,14 +59,36 @@ impl Api {
 }
 
 #[derive(Clone)]
-pub struct Auth([u8; 32]);
+pub struct Auth {
+    primary: [u8; 32],
+    previous: Option<[u8; 32]>,
+}
 
 #[derive(Clone)]
 pub struct RelayRoute;
 
 impl Auth {
     pub fn new(token: &str) -> Self {
-        Self(Sha256::digest(token.as_bytes()).into())
+        Self {
+            primary: Sha256::digest(token.as_bytes()).into(),
+            previous: None,
+        }
+    }
+
+    pub fn with_previous(token: &str, previous: Option<&str>) -> Self {
+        Self {
+            primary: Sha256::digest(token.as_bytes()).into(),
+            previous: previous.map(|prev| Sha256::digest(prev.as_bytes()).into()),
+        }
+    }
+
+    pub fn matches(&self, token: &str) -> bool {
+        let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+        let primary_ok = bool::from(self.primary.ct_eq(&digest));
+        let previous_ok = self
+            .previous
+            .is_some_and(|prev| bool::from(prev.ct_eq(&digest)));
+        primary_ok | previous_ok
     }
 }
 
@@ -75,9 +98,7 @@ pub async fn authorize(State(auth): State<Auth>, req: Request, next: Next) -> Re
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    if token
-        .is_some_and(|token| bool::from(auth.0.ct_eq(Sha256::digest(token.as_bytes()).as_slice())))
-    {
+    if token.is_some_and(|token| auth.matches(token)) {
         next.run(req).await
     } else {
         (
@@ -91,6 +112,10 @@ pub async fn authorize(State(auth): State<Auth>, req: Request, next: Next) -> Re
 pub fn management_router(api: Api, admin: Auth, cors: CorsAllowlist) -> Router {
     let mut management = Router::new()
         .route("/v1/overview", get(overview))
+        .route("/v1/cluster", get(cluster_status))
+        .route("/v1/cluster/transfer-leader", post(transfer_leader))
+        .route("/v1/cluster/snapshot", post(trigger_snapshot))
+        .route("/v1/cluster/members", post(change_cluster_member))
         .route("/v1/streams", get(streams))
         .route("/v1/streams/{stream}/status", get(status))
         .route("/v1/streams/{stream}/watermark", post(watermark))
@@ -868,6 +893,122 @@ async fn isolation(
     }
 }
 
+impl From<ClusterOpError> for ApiError {
+    fn from(err: ClusterOpError) -> Self {
+        let code = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_REQUEST);
+        Self::new(code, err.message)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransferLeaderBody {
+    #[serde(default)]
+    target_node_id: Option<u64>,
+}
+
+fn validate_peer_endpoint(raw: &str) -> ApiResult<String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| ApiError::invalid("invalid peer URL"))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ApiError::invalid(
+            "peer URL must be an origin-only http(s) endpoint without path, query, or credentials",
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+async fn cluster_status(State(api): State<Api>) -> ApiResult<impl IntoResponse> {
+    match api
+        .control
+        .request(ControlRequest::ClusterStatus)
+        .await
+        .map_err(ApiError::unavailable)?
+    {
+        ResponseBody::ClusterStatus(view) => Ok(Json(view)),
+        _ => Err(ApiError::unavailable(anyhow::anyhow!(
+            "unexpected cluster status response"
+        ))),
+    }
+}
+
+async fn transfer_leader(State(api): State<Api>, body: Bytes) -> ApiResult<impl IntoResponse> {
+    let req: TransferLeaderBody = if body.is_empty() {
+        TransferLeaderBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|_| ApiError::invalid("invalid transfer-leader JSON body"))?
+    };
+    match api
+        .control
+        .request(ControlRequest::TransferLeader {
+            target_node_id: req.target_node_id,
+        })
+        .await
+        .map_err(ApiError::unavailable)?
+    {
+        ResponseBody::TransferLeader(Ok(res)) => {
+            api.invalidate_overview();
+            Ok(Json(res))
+        }
+        ResponseBody::TransferLeader(Err(err)) => Err(err.into()),
+        _ => Err(ApiError::unavailable(anyhow::anyhow!(
+            "unexpected transfer-leader response"
+        ))),
+    }
+}
+
+async fn trigger_snapshot(State(api): State<Api>) -> ApiResult<impl IntoResponse> {
+    match api
+        .control
+        .request(ControlRequest::TriggerSnapshot)
+        .await
+        .map_err(ApiError::unavailable)?
+    {
+        ResponseBody::TriggerSnapshot(Ok(res)) => {
+            api.invalidate_overview();
+            Ok(Json(res))
+        }
+        ResponseBody::TriggerSnapshot(Err(err)) => Err(err.into()),
+        _ => Err(ApiError::unavailable(anyhow::anyhow!(
+            "unexpected snapshot trigger response"
+        ))),
+    }
+}
+
+async fn change_cluster_member(
+    State(api): State<Api>,
+    Json(mut change): Json<ConfChange>,
+) -> ApiResult<impl IntoResponse> {
+    match &mut change {
+        ConfChange::AddLearner { url, .. } | ConfChange::UpdatePeerUrl { url, .. } => {
+            *url = validate_peer_endpoint(url)?;
+        }
+        _ => {}
+    }
+    match api
+        .control
+        .request(ControlRequest::MembershipChange(change))
+        .await
+        .map_err(ApiError::unavailable)?
+    {
+        ResponseBody::MembershipChange(Ok(res)) => {
+            api.invalidate_overview();
+            Ok(Json(res))
+        }
+        ResponseBody::MembershipChange(Err(err)) => Err(err.into()),
+        _ => Err(ApiError::unavailable(anyhow::anyhow!(
+            "unexpected membership change response"
+        ))),
+    }
+}
+
 async fn delete_isolation(
     State(api): State<Api>,
     Path((stream, failure_id)): Path<(String, u64)>,
@@ -1417,5 +1558,162 @@ mod tests {
         );
         srv.abort();
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn cluster_admin_endpoints_and_dual_token_rotation_work() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let local_url = "http://127.0.0.1:1".to_owned();
+        let node = Control::open_native(NativeOptions::single(
+            dir.path().to_path_buf(),
+            local_url.clone(),
+            INTERNAL_TOKEN.to_owned(),
+        ))
+        .await?;
+        let mut client = Client::new(
+            reqwest::Client::new(),
+            vec![local_url.clone()],
+            INTERNAL_TOKEN.to_owned(),
+        );
+        client.use_local(local_url, node.clone());
+        let api = Api {
+            control: client,
+            runtime: crate::compute::runtime()?,
+            ingest: None,
+            store: None,
+            restore_mode: false,
+            blocked_authorities: Arc::new(Vec::new()),
+            inbox_reads: Arc::new(Semaphore::new(4)),
+            overview_cache: Arc::new(RwLock::new(None)),
+        };
+        let prev_token = "previous-admin-token-987654";
+        let app = management_router(
+            api,
+            Auth::with_previous(ADMIN_TOKEN, Some(prev_token)),
+            CorsAllowlist::default(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let http = reqwest::Client::new();
+
+        // Both primary and previous admin tokens are accepted during rotation; unknown rejected.
+        let r1 = http
+            .get(format!("{base}/v1/cluster"))
+            .bearer_auth(prev_token)
+            .send()
+            .await?;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let body: serde_json::Value = r1.json().await?;
+        assert_eq!(body["backend"], "native");
+        assert_eq!(body["native"]["voter_count"], 1);
+        assert_eq!(body["native"]["quorum_size"], 1);
+
+        let bad = http
+            .get(format!("{base}/v1/cluster"))
+            .bearer_auth("wrong-token-00000000")
+            .send()
+            .await?;
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+        // Transfer leader on single-voter cluster returns 400 Invalid cleanly.
+        let xfer = http
+            .post(format!("{base}/v1/cluster/transfer-leader"))
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        assert_eq!(xfer.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid peer URL on AddLearner is rejected with 400 before hitting consensus.
+        let bad_url = http
+            .post(format!("{base}/v1/cluster/members"))
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "op": "add_learner",
+                "node_id": 2,
+                "url": "http://127.0.0.1:9002/path-not-allowed"
+            }))
+            .send()
+            .await?;
+        assert_eq!(bad_url.status(), StatusCode::BAD_REQUEST);
+
+        // AddLearner with valid URL commits cleanly, and TriggerSnapshot produces a snapshot.
+        let add_ok = http
+            .post(format!("{base}/v1/cluster/members"))
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&serde_json::json!({
+                "op": "add_learner",
+                "node_id": 2,
+                "url": "http://127.0.0.1:19992"
+            }))
+            .send()
+            .await?;
+        assert_eq!(add_ok.status(), StatusCode::OK);
+        let add_json: serde_json::Value = add_ok.json().await?;
+        assert!(add_json["membership"]["learners"]["2"].is_string());
+
+        let snap_ok = http
+            .post(format!("{base}/v1/cluster/snapshot"))
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await?;
+        assert_eq!(snap_ok.status(), StatusCode::OK);
+        let snap_json: serde_json::Value = snap_ok.json().await?;
+        assert!(snap_json["last_included_index"].as_u64().unwrap() >= 1);
+
+        srv.abort();
+        node.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
+    fn prop_b16_dual_token_rotation_and_peer_url_validation() {
+        let mut rng = 0xB160_1234_u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for _ in 0..100 {
+            let primary = format!("tok-primary-{:016x}", next());
+            let prev = format!("tok-prev-{:016x}", next());
+            let other = format!("tok-other-{:016x}", next());
+            let auth = Auth::with_previous(&primary, Some(&prev));
+            assert!(auth.matches(&primary));
+            assert!(auth.matches(&prev));
+            assert!(!auth.matches(&other));
+            assert!(!auth.matches(""));
+            let single = Auth::new(&primary);
+            assert!(single.matches(&primary) && !single.matches(&prev));
+        }
+
+        // Valid origins (IPv4, DNS, IPv6, optional trailing slash) normalize cleanly without trailing '/'.
+        for (raw, expected) in [
+            ("http://127.0.0.1:8080", "http://127.0.0.1:8080"),
+            (
+                "https://node-1.internal:9443/",
+                "https://node-1.internal:9443",
+            ),
+            ("http://[::1]:8080", "http://[::1]:8080"),
+        ] {
+            assert_eq!(validate_peer_endpoint(raw).unwrap(), expected);
+        }
+        // Invalid URLs (userinfo, path, query, fragment, bad scheme, bad port) MUST be rejected.
+        for bad in [
+            "",
+            "ftp://127.0.0.1:8080",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080/api",
+            "http://127.0.0.1:8080?x=1",
+            "http://127.0.0.1:8080#frag",
+            "http://127.0.0.1:99999",
+            "http://:8080",
+        ] {
+            assert!(validate_peer_endpoint(bad).is_err(), "must reject {bad}");
+        }
     }
 }

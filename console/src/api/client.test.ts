@@ -74,4 +74,52 @@ describe('RustFluxClient', () => {
     );
     await expect(client.advanceWatermark('logs', 1000)).resolves.toBeUndefined();
   });
+
+  it('calls native cluster administration endpoints with expected payloads', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ backend: 'native', clock_ms: 100, native: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ previous_leader_id: 1, new_leader_id: 2 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ last_included_index: 50, last_included_term: 2, size: 1024 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ membership: { config_index: 51, voters: { '1': 'http://n1:8080' }, learners: { '4': 'http://n4:8080' } } }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new RustFluxClient({ baseUrl: 'http://localhost:8080', token: 'admin' });
+    const cluster = await client.getCluster();
+    expect(cluster.backend).toBe('native');
+
+    const xfer = await client.transferLeader(2);
+    expect(xfer.new_leader_id).toBe(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://localhost:8080/v1/cluster/transfer-leader',
+      expect.objectContaining({ method: 'POST', body: JSON.stringify({ target_node_id: 2 }) }),
+    );
+
+    const snap = await client.triggerSnapshot();
+    expect(snap.last_included_index).toBe(50);
+
+    const mem = await client.changeClusterMember({ op: 'add_learner', node_id: 4, url: 'http://n4:8080' });
+    expect(mem.membership.config_index).toBe(51);
+  });
 });

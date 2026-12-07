@@ -9,7 +9,10 @@ mod warm_pool;
 
 pub use manifest::*;
 pub use model::*;
-pub use native::{DEFAULT_SNAPSHOT_LOGS, NativeOptions};
+pub use native::{
+    ConfChange, DEFAULT_SNAPSHOT_LOGS, InternalTlsConfig, MemberRole, Membership, NativeOptions,
+    StoreInspection, VerifyReport, force_new_cluster, inspect_dir, verify_dir,
+};
 pub use state::{checkpoint_key, compute_id, outbox_key, window_id};
 
 use std::sync::{
@@ -101,6 +104,18 @@ impl Control {
         }
     }
 
+    pub async fn prepare_shutdown(&self) {
+        if let Backend::Native(native) = self.0.as_ref() {
+            native.prepare_shutdown().await;
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        if let Backend::Native(native) = self.0.as_ref() {
+            native.shutdown().await;
+        }
+    }
+
     pub async fn reconcile(self, stop: watch::Receiver<bool>) {
         match self.0.as_ref() {
             Backend::Postgres(pg) => pg.clone().reconcile(stop).await,
@@ -142,6 +157,12 @@ impl Control {
 pub enum Request {
     Write(Command),
     Overview,
+    ClusterStatus,
+    TransferLeader {
+        target_node_id: Option<u64>,
+    },
+    TriggerSnapshot,
+    MembershipChange(ConfChange),
     Pipeline(String),
     Status(String),
     Isolations(String),
@@ -161,6 +182,10 @@ pub enum Request {
 pub enum ResponseBody {
     Write(Reply),
     Overview(SharedOverview),
+    ClusterStatus(SharedClusterStatus),
+    TransferLeader(Result<ClusterTransferResult, ClusterOpError>),
+    TriggerSnapshot(Result<ClusterSnapshotResult, ClusterOpError>),
+    MembershipChange(Result<ClusterMembershipResult, ClusterOpError>),
     Pipeline(Box<Option<PipelineView>>),
     Status(Box<Option<Status>>),
     Isolations(Option<Vec<Isolation>>),
@@ -227,6 +252,16 @@ async fn handle_control_http(
     }
 }
 
+enum SendError {
+    /// Explicit 503 or connection error before execution: safe to retry across failover windows.
+    Retryable {
+        err: anyhow::Error,
+        hint_idx: Option<usize>,
+    },
+    /// Timeout or transport failure after dispatch: stop multi-pass retry to avoid duplicating ambiguous writes.
+    Uncertain(anyhow::Error),
+}
+
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<ClientInner>,
@@ -267,52 +302,100 @@ impl Client {
 
     pub async fn request(&self, request: Request) -> Result<ResponseBody> {
         let count = self.inner.urls.len();
-        let hint = self.inner.leader_hint.load(Ordering::Relaxed);
-        let start = if let Some((local_url, local_ctrl)) = &self.inner.local
-            && (matches!(local_ctrl.0.as_ref(), Backend::Postgres(_)) || local_ctrl.is_leader())
-            && let Some(local_idx) = self.inner.urls.iter().position(|url| url == local_url)
-        {
-            local_idx
-        } else if hint < count {
-            hint
-        } else if count > 1 {
-            // Control replicas in PG mode are stateless peers; spread traffic evenly.
-            self.inner.preferred.fetch_add(1, Ordering::Relaxed) % count
-        } else {
-            0
-        };
+        let max_passes = if count > 1 { 3 } else { 1 };
         let mut last = anyhow!("no control endpoint available");
-        for offset in 0..count {
-            let index = (start + offset) % count;
-            if count > 1
-                && let Some((local_url, local_ctrl)) = &self.inner.local
-                && self.inner.urls[index] == *local_url
-                && matches!(local_ctrl.0.as_ref(), Backend::Native(_))
-                && !local_ctrl.is_leader()
-            {
-                continue;
+
+        for pass in 0..max_passes {
+            if pass > 0 {
+                let backoff_ms = if pass == 1 { 80 } else { 200 };
+                time::sleep(Duration::from_millis(backoff_ms)).await;
             }
-            match self.send(&self.inner.urls[index], &request).await {
-                Ok(response) => return Ok(response),
-                Err(err) => {
-                    if index == hint {
-                        let _ = self.inner.leader_hint.compare_exchange(
-                            hint,
-                            usize::MAX,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
-                    }
-                    last = err;
+            let hint = self.inner.leader_hint.load(Ordering::Relaxed);
+            let start = if let Some((local_url, local_ctrl)) = &self.inner.local
+                && (matches!(local_ctrl.0.as_ref(), Backend::Postgres(_)) || local_ctrl.is_leader())
+                && let Some(local_idx) = self.inner.urls.iter().position(|url| url == local_url)
+            {
+                local_idx
+            } else if hint < count {
+                hint
+            } else if count > 1 {
+                self.inner.preferred.fetch_add(1, Ordering::Relaxed) % count
+            } else {
+                0
+            };
+
+            let mut saw_retryable = false;
+            let mut next_redirect: Option<usize> = None;
+            let mut tried = vec![false; count];
+
+            for _ in 0..count {
+                let index = match next_redirect.take().filter(|&r| !tried[r]) {
+                    Some(redir) => redir,
+                    None => match (0..count).map(|o| (start + o) % count).find(|&i| !tried[i]) {
+                        Some(i) => i,
+                        None => break,
+                    },
+                };
+                tried[index] = true;
+
+                if count > 1
+                    && let Some((local_url, local_ctrl)) = &self.inner.local
+                    && self.inner.urls[index] == *local_url
+                    && matches!(local_ctrl.0.as_ref(), Backend::Native(_))
+                    && !local_ctrl.is_leader()
+                {
+                    continue;
                 }
+                match self.send(&self.inner.urls[index], &request).await {
+                    Ok(response) => return Ok(response),
+                    Err(SendError::Retryable { err, hint_idx }) => {
+                        saw_retryable = true;
+                        if let Some(h) = hint_idx {
+                            self.inner.leader_hint.store(h, Ordering::Relaxed);
+                            if h != index && !tried[h] {
+                                next_redirect = Some(h);
+                            }
+                        } else if index == hint {
+                            let _ = self.inner.leader_hint.compare_exchange(
+                                hint,
+                                usize::MAX,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        last = err;
+                    }
+                    Err(SendError::Uncertain(err)) => {
+                        if index == hint {
+                            let _ = self.inner.leader_hint.compare_exchange(
+                                hint,
+                                usize::MAX,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            );
+                        }
+                        last = err;
+                    }
+                }
+            }
+            if !saw_retryable {
+                break;
             }
         }
         Err(last.context("control service unavailable"))
     }
 
-    async fn send(&self, base: &str, request: &Request) -> Result<ResponseBody> {
+    async fn send(
+        &self,
+        base: &str,
+        request: &Request,
+    ) -> std::result::Result<ResponseBody, SendError> {
         let timeout = match request {
             Request::Write(Command::FinishRestore { .. }) => Duration::from_secs(60),
+            Request::TriggerSnapshot => Duration::from_secs(30),
+            Request::TransferLeader { .. } | Request::MembershipChange(_) => {
+                Duration::from_secs(10)
+            }
             Request::Write(
                 Command::Commit { .. }
                 | Command::Complete { .. }
@@ -320,15 +403,23 @@ impl Client {
                 | Command::CheckpointBarrier { .. }
                 | Command::Collect { .. },
             )
-            | Request::Overview => Duration::from_secs(5),
+            | Request::Overview
+            | Request::ClusterStatus => Duration::from_secs(5),
             _ => Duration::from_secs(2),
         };
         if let Some((url, control)) = &self.inner.local
             && base == url
         {
-            return tokio::time::timeout(timeout, control.request(request.clone())).await?;
+            return match tokio::time::timeout(timeout, control.request(request.clone())).await {
+                Ok(Ok(resp)) => Ok(resp),
+                Ok(Err(err)) => Err(SendError::Retryable {
+                    err,
+                    hint_idx: None,
+                }),
+                Err(err) => Err(SendError::Uncertain(err.into())),
+            };
         }
-        let response = self
+        let response = match self
             .inner
             .http
             .post(format!("{base}/_control"))
@@ -336,18 +427,45 @@ impl Client {
             .timeout(timeout)
             .json(request)
             .send()
-            .await?
-            .error_for_status()?;
-        // Only pin a leader hint that matches an explicitly configured trusted control endpoint.
-        if let Some(hint) = response
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.is_connect() {
+                    return Err(SendError::Retryable {
+                        err: err.into(),
+                        hint_idx: None,
+                    });
+                }
+                return Err(SendError::Uncertain(err.into()));
+            }
+        };
+
+        // Always inspect trusted X-RustFlux-Leader header BEFORE error_for_status so 503 redirects
+        // immediately update leader_hint during failovers and transfers.
+        let hint_idx = response
             .headers()
             .get(HEADER_LEADER)
             .and_then(|v| v.to_str().ok())
-            && let Some(idx) = self.inner.urls.iter().position(|url| url == hint)
-        {
+            .and_then(|hint| self.inner.urls.iter().position(|url| url == hint));
+        if let Some(idx) = hint_idx {
             self.inner.leader_hint.store(idx, Ordering::Relaxed);
         }
-        Ok(response.json().await?)
+
+        let status = response.status();
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            return Err(SendError::Retryable {
+                err: anyhow!("control endpoint {base} returned 503 Service Unavailable"),
+                hint_idx,
+            });
+        }
+        let response = response
+            .error_for_status()
+            .map_err(|err| SendError::Uncertain(err.into()))?;
+        response
+            .json()
+            .await
+            .map_err(|err| SendError::Uncertain(err.into()))
     }
 
     pub async fn write(&self, command: Command) -> Result<Reply> {
@@ -400,7 +518,6 @@ mod tests {
             vec![url_a, url_b],
             "test-token-123456".into(),
         );
-        // 4 requests: first hits A (503) -> fails over to B; remaining 3 round-robin across A and B.
         for _ in 0..4 {
             assert!(matches!(
                 client.request(Request::Status("s".into())).await?,
@@ -415,29 +532,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn client_pins_trusted_leader_hint_and_ignores_untrusted_hints() -> Result<()> {
+    async fn client_pins_trusted_leader_hint_even_on_503_and_ignores_untrusted_hints() -> Result<()>
+    {
         let hits_a = Arc::new(AtomicUsize::new(0));
         let hits_b = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::new(AtomicUsize::new(0));
 
-        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let url_b = format!("http://{}", listener_b.local_addr()?);
-        let url_b_hdr = url_b.clone();
+        let listener_c = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url_c = format!("http://{}", listener_c.local_addr()?);
 
+        // Node A returns 503 with X-RustFlux-Leader pointing to C!
         let app_a = Router::new().route(
             "/_control",
             post({
                 let hits = hits_a.clone();
-                let leader = url_b_hdr.clone();
+                let leader = url_c.clone();
                 move || {
                     let hits = hits.clone();
                     let leader = leader.clone();
                     async move {
                         hits.fetch_add(1, Ordering::AcqRel);
-                        (
-                            [(HEADER_LEADER, leader)],
-                            Json(ResponseBody::Status(Box::new(None))),
-                        )
-                            .into_response()
+                        (StatusCode::SERVICE_UNAVAILABLE, [(HEADER_LEADER, leader)]).into_response()
                     }
                 }
             }),
@@ -454,6 +569,24 @@ mod tests {
                     let hits = hits.clone();
                     async move {
                         hits.fetch_add(1, Ordering::AcqRel);
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                }
+            }),
+        );
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url_b = format!("http://{}", listener_b.local_addr()?);
+        let srv_b = tokio::spawn(async move { axum::serve(listener_b, app_b).await });
+
+        // Node C succeeds and emits an untrusted evil hint that must be ignored.
+        let app_c = Router::new().route(
+            "/_control",
+            post({
+                let hits = hits_c.clone();
+                move || {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::AcqRel);
                         (
                             [(HEADER_LEADER, "http://evil-unconfigured:9999")],
                             Json(ResponseBody::Status(Box::new(None))),
@@ -463,11 +596,11 @@ mod tests {
                 }
             }),
         );
-        let srv_b = tokio::spawn(async move { axum::serve(listener_b, app_b).await });
+        let srv_c = tokio::spawn(async move { axum::serve(listener_c, app_c).await });
 
         let client = Client::new(
             reqwest::Client::new(),
-            vec![url_a, url_b],
+            vec![url_a, url_b, url_c],
             "test-token-123456".into(),
         );
         for _ in 0..5 {
@@ -478,9 +611,129 @@ mod tests {
         }
         srv_a.abort();
         srv_b.abort();
-        // First request hits A and receives leader hint B; remaining 4 hit B directly.
+        srv_c.abort();
+        // First request hits A (503 + X-RustFlux-Leader=C), jumps straight to C skipping B!
         assert_eq!(hits_a.load(Ordering::Acquire), 1);
-        assert_eq!(hits_b.load(Ordering::Acquire), 4);
+        assert_eq!(hits_b.load(Ordering::Acquire), 0);
+        assert_eq!(hits_c.load(Ordering::Acquire), 5);
+        Ok(())
+    }
+
+    /// Property B15 (Bug #10 / Invariant I18): Across random cluster sizes & leader positions,
+    /// a 503 with trusted X-RustFlux-Leader jumps straight to the hinted leader and pins it,
+    /// while untrusted external hints are strictly ignored.
+    #[tokio::test]
+    async fn prop_b15_client_503_leader_hint_routing_and_allowlist() -> Result<()> {
+        for trial in 0usize..12 {
+            let n = 3 + (trial % 3); // 3, 4, or 5 nodes
+            let leader_idx = (trial * 7 + 2) % n;
+            let mut listeners = Vec::new();
+            let mut urls = Vec::new();
+            for _ in 0..n {
+                let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                urls.push(format!("http://{}", l.local_addr()?));
+                listeners.push(l);
+            }
+            let leader_url = urls[leader_idx].clone();
+            let hits: Vec<_> = (0..n).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+            let mut srvs = Vec::new();
+            for (i, l) in listeners.into_iter().enumerate() {
+                let h = hits[i].clone();
+                let lurl = leader_url.clone();
+                let is_leader = i == leader_idx;
+                let app = Router::new().route(
+                    "/_control",
+                    post(move || {
+                        let h = h.clone();
+                        let lurl = lurl.clone();
+                        async move {
+                            h.fetch_add(1, Ordering::AcqRel);
+                            if is_leader {
+                                (
+                                    [(HEADER_LEADER, "http://evil-hint.invalid:9999")],
+                                    Json(ResponseBody::Status(Box::new(None))),
+                                )
+                                    .into_response()
+                            } else {
+                                (StatusCode::SERVICE_UNAVAILABLE, [(HEADER_LEADER, lurl)])
+                                    .into_response()
+                            }
+                        }
+                    }),
+                );
+                srvs.push(tokio::spawn(async move { axum::serve(l, app).await }));
+            }
+            let client = Client::new(
+                reqwest::Client::new(),
+                urls,
+                "prop-client-token-123456".into(),
+            );
+            for _ in 0..4 {
+                assert!(matches!(
+                    client.request(Request::Status("p".into())).await?,
+                    ResponseBody::Status(s) if s.is_none()
+                ));
+            }
+            for s in srvs {
+                s.abort();
+            }
+            // Leader served all 4 requests; at most 1 non-leader probe occurred before pinning!
+            assert_eq!(hits[leader_idx].load(Ordering::Acquire), 4);
+            let non_leader_hits: usize = hits
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != leader_idx)
+                .map(|(_, h)| h.load(Ordering::Acquire))
+                .sum();
+            assert!(
+                non_leader_hits <= 1,
+                "trial {trial}: non_leader_hits={non_leader_hits}"
+            );
+        }
+        // A10: Stale 503 redirect (0 -> 2, where 2 also returns 503 without hint) must still try
+        // the remaining untried node (1) within the same pass rather than skipping it.
+        let mut listeners = Vec::new();
+        let mut urls = Vec::new();
+        for _ in 0..3 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            urls.push(format!("http://{}", l.local_addr()?));
+            listeners.push(l);
+        }
+        let stale_target = urls[2].clone();
+        let hits: Vec<_> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let mut srvs = Vec::new();
+        for (i, l) in listeners.into_iter().enumerate() {
+            let h = hits[i].clone();
+            let stale = stale_target.clone();
+            let app = Router::new().route(
+                "/_control",
+                post(move || {
+                    let h = h.clone();
+                    let stale = stale.clone();
+                    async move {
+                        h.fetch_add(1, Ordering::AcqRel);
+                        match i {
+                            0 => (StatusCode::SERVICE_UNAVAILABLE, [(HEADER_LEADER, stale)])
+                                .into_response(),
+                            2 => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                            _ => Json(ResponseBody::Status(Box::new(None))).into_response(),
+                        }
+                    }
+                }),
+            );
+            srvs.push(tokio::spawn(async move { axum::serve(l, app).await }));
+        }
+        let client = Client::new(reqwest::Client::new(), urls, "stale-hint-token-1234".into());
+        assert!(matches!(
+            client.request(Request::Status("s".into())).await?,
+            ResponseBody::Status(s) if s.is_none()
+        ));
+        for s in srvs {
+            s.abort();
+        }
+        // Single pass hit each node at most once and reached the true leader (node 1).
+        assert_eq!(hits[1].load(Ordering::Acquire), 1);
+        assert!(hits[0].load(Ordering::Acquire) <= 1 && hits[2].load(Ordering::Acquire) <= 1);
         Ok(())
     }
 }

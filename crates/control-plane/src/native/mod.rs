@@ -1,10 +1,15 @@
-mod consensus;
+mod core;
 pub(crate) mod protocol;
+mod runtime;
+#[cfg(test)]
+mod sim;
 mod storage;
+mod tls;
 mod transfer;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -17,99 +22,182 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use serde::Serialize;
 use tokio::sync::{oneshot, watch};
 use tokio::time;
 
-use consensus::{ConsensusHandle, ConsensusMsg, NativeError};
+use core::{NativeError, NodeRole};
 use protocol::{
-    AppendRequest, HEADER_FORWARDED, HEADER_LEADER, NodeId, SnapshotChunkRequest, SnapshotMeta,
-    VoteRequest,
+    AppendRequest, HEADER_FORWARDED, HEADER_LEADER, NodeId, ReadIndexRequest, SnapshotChunkRequest,
+    SnapshotMeta, TimeoutNowRequest, VoteRequest,
 };
+use runtime::{ConsensusHandle, ConsensusMsg, try_idle_fast_reply};
 use transfer::hex_decode_32;
 
 use crate::{
-    ClusterOverview, Command, GC_BATCH_LIMIT, Manifest, MetadataBackend, NativeClusterInfo, Reply,
-    Request, ResponseBody, now_ms,
+    ClusterMembershipResult, ClusterOpError, ClusterOverview, ClusterSnapshotResult,
+    ClusterStatusView, ClusterTransferResult, Command, GC_BATCH_LIMIT, Manifest, MetadataBackend,
+    NativeClusterInfo, Reply, Request, ResponseBody, SharedClusterStatus, SharedOverview, now_ms,
+    state::Catalog,
 };
 
-pub use protocol::DEFAULT_SNAPSHOT_LOGS;
+pub use protocol::{ConfChange, DEFAULT_SNAPSHOT_LOGS, MemberRole, Membership};
+pub use storage::{StoreInspection, VerifyReport, force_new_cluster, inspect_dir, verify_dir};
+pub use tls::InternalTlsConfig;
 
 #[derive(Clone, Debug)]
 pub struct NativeOptions {
     pub node_id: NodeId,
+    pub self_url: String,
     pub peers: BTreeMap<NodeId, String>,
+    pub cluster_id: Option<String>,
+    pub join_mode: bool,
+    pub follower_reads: bool,
     pub data_dir: PathBuf,
     pub internal_token: String,
     pub snapshot_logs: u64,
+    pub tls: Option<InternalTlsConfig>,
 }
 
 impl NativeOptions {
     pub fn single(data_dir: PathBuf, local_url: String, internal_token: String) -> Self {
         Self {
             node_id: 1,
+            self_url: local_url.clone(),
             peers: BTreeMap::from([(1, local_url)]),
+            cluster_id: None,
+            join_mode: false,
+            follower_reads: false,
             data_dir,
             internal_token,
             snapshot_logs: DEFAULT_SNAPSHOT_LOGS,
+            tls: None,
         }
     }
 }
 
-const OVERVIEW_CACHE_TTL_MS: u64 = 250;
+const OVERVIEW_TTL_NS: u64 = 250_000_000;
+const STATUS_TTL_NS: u64 = 100_000_000;
+const METRICS_TTL_NS: u64 = 250_000_000;
+const FOLLOWER_READ_WAIT_MS: u64 = 50;
 
-struct CachedOverview {
-    last_applied: u64,
-    snapshot_index: u64,
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TelemetryKey {
+    epoch: u64,
     term: u64,
-    cached_at_ms: u64,
-    overview: crate::SharedOverview,
+    commit: u64,
+    last_log: u64,
+    applied: u64,
+    snap: u64,
+    pending: u64,
+    wal_b: u64,
+    snap_b: u64,
+    fsyncs: u64,
+    leader: bool,
+    fresh: bool,
+}
+
+struct TtlCache<K, V>(RwLock<Option<(K, u64, V)>>);
+impl<K: Copy + Eq, V: Clone> TtlCache<K, V> {
+    fn new() -> Self {
+        Self(RwLock::new(None))
+    }
+    fn clear(&self) {
+        *self.0.write().expect("cache") = None;
+    }
+    fn get(&self, key: K, now: u64, ttl: u64) -> Option<V> {
+        let g = self.0.read().expect("cache");
+        g.as_ref()
+            .filter(|(k, at, _)| *k == key && now.saturating_sub(*at) < ttl)
+            .map(|(_, _, v)| v.clone())
+    }
+    fn set(&self, key: K, now: u64, val: V) {
+        *self.0.write().expect("cache") = Some((key, now, val));
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct NativeControl {
     handle: Arc<ConsensusHandle>,
-    overview_cache: Arc<RwLock<Option<CachedOverview>>>,
+    overview_cache: Arc<TtlCache<[u64; 5], SharedOverview>>,
+    status_cache: Arc<TtlCache<TelemetryKey, SharedClusterStatus>>,
+    metrics_cache: Arc<TtlCache<TelemetryKey, Bytes>>,
+}
+
+#[inline]
+fn effective_now_ms(c: &Catalog) -> u64 {
+    now_ms().max(c.pg_clock())
 }
 
 impl NativeControl {
     pub(crate) async fn open(options: NativeOptions) -> Result<Self> {
-        let cfg = consensus::NativeConfig {
-            node_id: options.node_id,
-            peers: options.peers,
-            data_dir: options.data_dir,
-            internal_token: options.internal_token,
-            snapshot_logs: options.snapshot_logs,
-        };
-        let handle = consensus::start(cfg).await?;
         Ok(Self {
-            handle: Arc::new(handle),
-            overview_cache: Arc::new(RwLock::new(None)),
+            handle: Arc::new(runtime::start(options).await?),
+            overview_cache: Arc::new(TtlCache::new()),
+            status_cache: Arc::new(TtlCache::new()),
+            metrics_cache: Arc::new(TtlCache::new()),
         })
     }
 
+    #[inline]
     pub(crate) fn is_leader(&self) -> bool {
         self.handle.is_active_leader()
     }
-
+    pub(crate) async fn prepare_shutdown(&self) {
+        self.handle.prepare_shutdown().await;
+    }
+    pub(crate) async fn shutdown(&self) {
+        self.handle.shutdown().await;
+    }
     pub(crate) fn leader_url(&self) -> Option<String> {
-        let view = self.handle.view.read().expect("leader view read");
-        view.has_fresh_leader()
-            .then(|| view.leader_url.clone())
+        self.handle
+            .has_fresh_leader()
+            .then(|| self.handle.view_arc().leader_url.clone())
             .flatten()
     }
 
+    /// Lock-free readiness probe (zero RwLock / clone on active Leader!).
     pub(crate) async fn ready(&self) -> Result<()> {
-        let view = self.handle.view.read().expect("leader view read").clone();
-        if view.is_active_leader() {
+        let now_ns = self.handle.elapsed_ns();
+        if self.handle.is_active_leader_at(now_ns) {
             return Ok(());
         }
-        if view.has_fresh_leader()
-            && let Some(leader) = view.leader_url
-            && leader != self.handle.self_url
-        {
-            return Ok(());
+        if self.handle.has_fresh_leader_at(now_ns) {
+            let v = self.handle.view_arc();
+            if v.leader_url
+                .as_deref()
+                .is_some_and(|l| l != v.self_url.as_ref())
+            {
+                return Ok(());
+            }
         }
         Err(anyhow!("native metadata cluster has no active leader"))
+    }
+
+    fn invalidate_caches(&self) {
+        self.overview_cache.clear();
+        self.status_cache.clear();
+        self.metrics_cache.clear();
+    }
+
+    #[inline]
+    fn telemetry_key_at(&self, now_ns: u64) -> TelemetryKey {
+        let (h, w) = (&self.handle.hot, &self.handle.wal_stats);
+        let r = Ordering::Relaxed;
+        TelemetryKey {
+            epoch: h.view_epoch.load(Ordering::Acquire),
+            term: h.term.load(r),
+            commit: h.commit_index.load(r),
+            last_log: h.last_log_index.load(r),
+            applied: h.last_applied.load(r),
+            snap: h.snapshot_index.load(r),
+            pending: h.pending_proposals.load(r),
+            wal_b: w.wal_disk_bytes.load(r),
+            snap_b: w.snapshot_disk_bytes.load(r),
+            fsyncs: w.fsync_count.load(r),
+            leader: self.handle.is_active_leader_at(now_ns),
+            fresh: self.handle.has_fresh_leader_at(now_ns),
+        }
     }
 
     async fn read_barrier(&self, force_quorum: bool) -> Result<()> {
@@ -121,56 +209,110 @@ impl NativeControl {
             .msg_tx
             .send(ConsensusMsg::ReadIndex(tx))
             .await
-            .map_err(|_| anyhow!("consensus actor stopped"))?;
-        rx.await
-            .map_err(|_| anyhow!("consensus actor dropped read barrier"))?
-            .map_err(anyhow::Error::from)
+            .map_err(|_| anyhow!("actor stopped"))?;
+        let _ = rx
+            .await
+            .map_err(|_| anyhow!("read barrier dropped"))?
+            .map_err(anyhow::Error::from)?;
+        Ok(())
     }
 
-    async fn propose(&self, command: Command) -> Result<Reply> {
-        // Lock-free multi-core fast-path for idle read-like commands under valid Leader lease:
-        // avoids funneling idle worker Claim/Reconcile/Collect polls through ConsensusActor.
-        if self.is_leader() {
-            match &command {
-                Command::Claim { lane, token, .. } => {
-                    let guard = self.handle.applied.read().expect("applied read");
-                    if !guard.catalog.can_claim(*lane, token, now_ms()) {
-                        return Ok(Reply::Work(Box::new(None)));
-                    }
+    async fn try_follower_read_barrier(&self) -> bool {
+        if !self.handle.follower_reads || !self.handle.has_fresh_leader() {
+            return false;
+        }
+        let v = self.handle.view_arc();
+        let Some(lurl) = v.leader_url.as_deref() else {
+            return false;
+        };
+        if v.cluster_id.is_empty() || lurl == v.self_url.as_ref() {
+            return false;
+        }
+        let req = ReadIndexRequest {
+            cluster_id: Arc::clone(&v.cluster_id),
+            from_node_id: self.handle.node_id,
+        };
+        let Ok(resp) = self.handle.transport.send_read_index(lurl, &req).await else {
+            return false;
+        };
+        if !resp.ok {
+            return false;
+        }
+        let mut rx = self.handle.applied_watch.clone();
+        if *rx.borrow() >= resp.read_index {
+            return true;
+        }
+        let wait = async {
+            loop {
+                if *rx.borrow_and_update() >= resp.read_index {
+                    return true;
                 }
-                Command::Reconcile { .. } => {
-                    let guard = self.handle.applied.read().expect("applied read");
-                    if !guard.catalog.needs_reconcile(now_ms()) {
-                        return Ok(Reply::Unit(Ok(())));
-                    }
+                if rx.changed().await.is_err() {
+                    return false;
                 }
-                Command::CheckpointBarrier { .. } => {
-                    let guard = self.handle.applied.read().expect("applied read");
-                    if !guard.catalog.checkpoint_due(now_ms()) {
-                        return Ok(Reply::Unit(Ok(())));
-                    }
-                }
-                Command::Collect { .. } => {
-                    let guard = self.handle.applied.read().expect("applied read");
-                    if !guard.catalog.needs_collect(now_ms()) {
-                        return Ok(Reply::Garbage(Vec::new()));
-                    }
-                }
-                _ => {}
+            }
+        };
+        matches!(
+            time::timeout(Duration::from_millis(FOLLOWER_READ_WAIT_MS), wait).await,
+            Ok(true)
+        )
+    }
+
+    async fn propose(&self, cmd: Command) -> Result<Reply> {
+        let is_idle = matches!(
+            cmd,
+            Command::Claim { .. }
+                | Command::Reconcile { .. }
+                | Command::CheckpointBarrier { .. }
+                | Command::Collect { .. }
+        );
+        if self.is_leader() && is_idle {
+            let g = self.handle.applied.read().expect("applied read");
+            if let Some(r) = try_idle_fast_reply(&g.catalog, &cmd, effective_now_ms(&g.catalog)) {
+                return Ok(r);
             }
         }
         let (tx, rx) = oneshot::channel();
         self.handle
             .msg_tx
-            .send(ConsensusMsg::Propose(consensus::Proposal {
-                command,
-                reply: tx,
-            }))
+            .send(ConsensusMsg::Propose(cmd, tx))
             .await
-            .map_err(|_| anyhow!("consensus actor stopped"))?;
+            .map_err(|_| anyhow!("actor stopped"))?;
         rx.await
-            .map_err(|_| anyhow!("consensus actor dropped proposal"))?
+            .map_err(|_| anyhow!("proposal dropped"))?
             .map_err(anyhow::Error::from)
+    }
+
+    fn build_native_info(&self, v: &core::CoreView, now_ns: u64) -> NativeClusterInfo {
+        let (h, w, r) = (&self.handle.hot, &self.handle.wal_stats, Ordering::Relaxed);
+        let healthy = v
+            .peers
+            .iter()
+            .filter(|p| p.member_role == MemberRole::Voter && p.healthy)
+            .count();
+        NativeClusterInfo {
+            cluster_id: v.cluster_id.to_string(),
+            node_id: self.handle.node_id,
+            role: v.hot.role.as_str().to_owned(),
+            term: h.term.load(r),
+            leader_id: v.leader_id,
+            leader_url: v.leader_url.clone(),
+            peer_count: v.membership.peer_count(),
+            voter_count: v.membership.voters.len(),
+            learner_count: v.membership.learners.len(),
+            quorum_size: v.membership.quorum(),
+            healthy_voters: healthy,
+            commit_index: h.commit_index.load(r),
+            last_log_index: h.last_log_index.load(r),
+            last_applied: h.last_applied.load(r),
+            snapshot_index: h.snapshot_index.load(r),
+            config_index: v.membership.config_index,
+            lease_remaining_ms: self.handle.lease_remaining_ms_at(now_ns),
+            wal_disk_bytes: w.wal_disk_bytes.load(r),
+            snapshot_disk_bytes: w.snapshot_disk_bytes.load(r),
+            pending_proposals: h.pending_proposals.load(r) as usize,
+            peers: v.peers.clone(),
+        }
     }
 
     pub(crate) async fn collect_page(&self) -> Result<(Vec<String>, bool)> {
@@ -178,187 +320,370 @@ impl NativeControl {
             return Ok((Vec::new(), false));
         }
         let needed = {
-            let guard = self.handle.applied.read().expect("applied read");
-            guard.catalog.needs_collect(now_ms())
+            let g = self.handle.applied.read().expect("applied read");
+            g.catalog.needs_collect(effective_now_ms(&g.catalog))
         };
         if !needed {
             return Ok((Vec::new(), false));
         }
-        let reply = self.propose(Command::Collect { now: 0 }).await?;
-        let Reply::Garbage(keys) = reply else {
+        let Reply::Garbage(keys) = self.propose(Command::Collect { now: 0 }).await? else {
             anyhow::bail!("unexpected collect reply");
         };
         let due = {
-            let guard = self.handle.applied.read().expect("applied read");
-            guard.catalog.has_due_expirations(now_ms())
+            let g = self.handle.applied.read().expect("applied read");
+            g.catalog.has_due_expirations(effective_now_ms(&g.catalog))
         };
         Ok((keys.clone(), due || keys.len() >= GC_BATCH_LIMIT))
     }
 
-    pub(crate) async fn request(&self, request: Request) -> Result<ResponseBody> {
-        match request {
-            Request::Write(cmd) => Ok(ResponseBody::Write(self.propose(cmd).await?)),
-            Request::Overview => {
-                self.read_barrier(false).await?;
-                let view = self.handle.view.read().expect("leader view read").clone();
-                let guard = self.handle.applied.read().expect("applied read");
-                let now = now_ms().max(guard.catalog.pg_clock());
-                if let Some(cached) = self.overview_cache.read().expect("overview cache").as_ref()
-                    && cached.last_applied == guard.last_applied
-                    && cached.snapshot_index == guard.snapshot_index
-                    && cached.term == view.term
-                    && now.saturating_sub(cached.cached_at_ms) < OVERVIEW_CACHE_TTL_MS
-                {
-                    return Ok(ResponseBody::Overview(cached.overview.clone()));
-                }
-                let role = match view.role {
-                    consensus::NodeRole::Leader => "leader",
-                    consensus::NodeRole::Follower => "follower",
-                    consensus::NodeRole::Candidate => "candidate",
+    fn cluster_status_at(&self, now_ns: u64) -> SharedClusterStatus {
+        let key = self.telemetry_key_at(now_ns);
+        if let Some(st) = self.status_cache.get(key, now_ns, STATUS_TTL_NS) {
+            return st;
+        }
+        let v = self.handle.view_arc();
+        let now = effective_now_ms(&self.handle.applied.read().expect("applied read").catalog);
+        let st = SharedClusterStatus(Arc::new(ClusterStatusView {
+            backend: MetadataBackend::Native,
+            clock_ms: now,
+            native: Some(self.build_native_info(&v, now_ns)),
+        }));
+        self.status_cache.set(key, now_ns, st.clone());
+        st
+    }
+
+    fn render_metrics_body(&self) -> Option<Bytes> {
+        let now_ns = self.handle.elapsed_ns();
+        let key = self.telemetry_key_at(now_ns);
+        if !(key.leader || key.fresh) {
+            return None;
+        }
+        if let Some(b) = self.metrics_cache.get(key, now_ns, METRICS_TTL_NS) {
+            return Some(b);
+        }
+        use std::fmt::Write;
+        let v = self.handle.view_arc();
+        let i = self.build_native_info(&v, now_ns);
+        // Invariant I16 (CE-16): on Followers in N>=5 clusters, fresh leader contact implies healthy quorum.
+        let qok = (key.leader && i.healthy_voters >= i.quorum_size) || (!key.leader && key.fresh);
+        let (c, w, r) = (&v.counters, &self.handle.wal_stats, Ordering::Relaxed);
+        let g = self.handle.applied.read().expect("applied read");
+        let now = effective_now_ms(&g.catalog);
+        let d = g.catalog.demand(now);
+        let mut s = String::with_capacity(2048);
+        let _ = write!(
+            s,
+            "# TYPE rustflux_worker_demand gauge\n\
+             rustflux_worker_demand{{lane=\"raw\"}} {}\n\
+             rustflux_worker_demand{{lane=\"compute\"}} {}\n",
+            d.raw, d.compute
+        );
+        let (gt, ct) = ("gauge", "counter");
+        let rows: [(&str, &str, u64); 26] = [
+            ("warm_slots", gt, d.warm_slots as u64),
+            ("warm_pool_target", gt, d.warm_target as u64),
+            ("maintenance_leader", gt, u64::from(key.leader)),
+            ("native_term", gt, i.term),
+            ("native_commit_index", gt, i.commit_index),
+            ("native_last_log_index", gt, i.last_log_index),
+            ("native_applied_index", gt, g.last_applied),
+            ("native_snapshot_index", gt, g.snapshot_index),
+            ("native_quorum_healthy", gt, u64::from(qok)),
+            ("native_voters_total", gt, i.voter_count as u64),
+            ("native_learners_total", gt, i.learner_count as u64),
+            ("native_healthy_voters", gt, i.healthy_voters as u64),
+            ("native_lease_remaining_ms", gt, i.lease_remaining_ms),
+            ("native_pending_proposals", gt, i.pending_proposals as u64),
+            ("native_wal_disk_bytes", gt, i.wal_disk_bytes),
+            ("native_snapshot_disk_bytes", gt, i.snapshot_disk_bytes),
+            ("native_elections_total", ct, c.elections_started),
+            ("native_leader_changes_total", ct, c.leader_changes),
+            ("native_step_downs_total", ct, c.step_downs),
+            ("native_transfers_total", ct, c.transfers_completed),
+            ("native_snapshots_total", ct, c.snapshots_completed),
+            (
+                "native_snapshot_last_duration_ms",
+                gt,
+                w.snapshot_last_duration_ms.load(r),
+            ),
+            ("native_wal_fsync_count_total", ct, w.fsync_count.load(r)),
+            (
+                "native_wal_fsync_duration_ms_sum",
+                ct,
+                w.fsync_duration_ms_sum.load(r),
+            ),
+            (
+                "native_wal_fsync_duration_ms_max",
+                gt,
+                w.fsync_duration_ms_max.load(r),
+            ),
+            (
+                "native_group_commit_entries_total",
+                ct,
+                w.group_commit_entries.load(r),
+            ),
+        ];
+        for (k, ty, val) in rows {
+            let _ = writeln!(s, "# TYPE rustflux_{k} {ty}\nrustflux_{k} {val}");
+        }
+        if v.hot.role == NodeRole::Leader && !i.peers.is_empty() {
+            s.push_str("# TYPE rustflux_native_peer_match_index gauge\n# TYPE rustflux_native_peer_lag gauge\n# TYPE rustflux_native_peer_healthy gauge\n# TYPE rustflux_native_peer_rpc_errors_total counter\n");
+            for p in i.peers.iter().filter(|p| !p.is_self) {
+                let role = if p.member_role == MemberRole::Voter {
+                    "voter"
+                } else {
+                    "learner"
                 };
-                let overview = crate::SharedOverview(Arc::new(ClusterOverview {
+                let _ = write!(
+                    s,
+                    "rustflux_native_peer_match_index{{peer_id=\"{id}\",role=\"{role}\"}} {}\n\
+                     rustflux_native_peer_lag{{peer_id=\"{id}\",role=\"{role}\"}} {}\n\
+                     rustflux_native_peer_healthy{{peer_id=\"{id}\",role=\"{role}\"}} {}\n\
+                     rustflux_native_peer_rpc_errors_total{{peer_id=\"{id}\",role=\"{role}\"}} {}\n",
+                    p.match_index,
+                    p.replication_lag,
+                    u8::from(p.healthy),
+                    p.rpc_errors,
+                    id = p.node_id,
+                );
+            }
+        }
+        g.catalog.write_window_metrics(&mut s, now);
+        let body = Bytes::from(s);
+        self.metrics_cache.set(key, now_ns, body.clone());
+        Some(body)
+    }
+
+    fn serve_local_read(&self, request: Request) -> Result<ResponseBody> {
+        let g = self.handle.applied.read().expect("applied read");
+        match request {
+            Request::Overview => {
+                let (now_ns, v) = (self.handle.elapsed_ns(), self.handle.view_arc());
+                let key = [
+                    g.last_applied,
+                    g.snapshot_index,
+                    self.handle.hot.term.load(Ordering::Relaxed),
+                    v.membership.config_index,
+                    self.handle.hot.view_epoch.load(Ordering::Acquire),
+                ];
+                if let Some(ov) = self.overview_cache.get(key, now_ns, OVERVIEW_TTL_NS) {
+                    return Ok(ResponseBody::Overview(ov));
+                }
+                let now = effective_now_ms(&g.catalog);
+                let ov = SharedOverview(Arc::new(ClusterOverview {
                     backend: MetadataBackend::Native,
                     clock_ms: now,
-                    demand: guard.catalog.demand(now),
-                    streams: guard.catalog.all_statuses(now),
-                    native: Some(NativeClusterInfo {
-                        node_id: self.handle.node_id,
-                        role: role.to_owned(),
-                        term: view.term,
-                        leader_id: view.leader_id,
-                        leader_url: view.leader_url,
-                        peer_count: self.handle.peer_count,
-                        last_applied: guard.last_applied,
-                        snapshot_index: guard.snapshot_index,
-                    }),
+                    demand: g.catalog.demand(now),
+                    streams: g.catalog.all_statuses(now),
+                    native: Some(self.build_native_info(&v, now_ns)),
                 }));
-                let last_applied = guard.last_applied;
-                let snapshot_index = guard.snapshot_index;
-                drop(guard);
-                *self.overview_cache.write().expect("overview cache write") =
-                    Some(CachedOverview {
-                        last_applied,
-                        snapshot_index,
-                        term: view.term,
-                        cached_at_ms: now,
-                        overview: overview.clone(),
-                    });
-                Ok(ResponseBody::Overview(overview))
+                drop(g);
+                self.overview_cache.set(key, now_ns, ov.clone());
+                Ok(ResponseBody::Overview(ov))
             }
-            Request::Pipeline(name) => {
-                self.read_barrier(false).await?;
-                let guard = self.handle.applied.read().expect("applied read");
-                let pipeline = guard.catalog.pipeline(&name).cloned();
-                Ok(ResponseBody::Pipeline(Box::new(pipeline)))
+            Request::ClusterStatus => {
+                drop(g);
+                Ok(ResponseBody::ClusterStatus(
+                    self.cluster_status_at(self.handle.elapsed_ns()),
+                ))
             }
-            Request::Status(name) => {
-                self.read_barrier(false).await?;
-                let guard = self.handle.applied.read().expect("applied read");
-                let status = guard.catalog.status(&name, now_ms());
-                Ok(ResponseBody::Status(Box::new(status)))
-            }
-            Request::Isolations(stream) => {
-                self.read_barrier(false).await?;
-                let guard = self.handle.applied.read().expect("applied read");
-                Ok(ResponseBody::Isolations(guard.catalog.isolations(&stream)))
-            }
-            Request::Isolation { stream, failure_id } => {
-                self.read_barrier(false).await?;
-                let guard = self.handle.applied.read().expect("applied read");
-                let entry = guard.catalog.isolation(&stream, failure_id).cloned();
-                Ok(ResponseBody::Isolation(Box::new(entry)))
-            }
+            Request::Pipeline(n) => Ok(ResponseBody::Pipeline(Box::new(
+                g.catalog.pipeline(&n).cloned(),
+            ))),
+            Request::Status(n) => Ok(ResponseBody::Status(Box::new(
+                g.catalog.status(&n, effective_now_ms(&g.catalog)),
+            ))),
+            Request::Isolations(s) => Ok(ResponseBody::Isolations(g.catalog.isolations(&s))),
+            Request::Isolation { stream, failure_id } => Ok(ResponseBody::Isolation(Box::new(
+                g.catalog.isolation(&stream, failure_id).cloned(),
+            ))),
             Request::Admit {
                 stream,
                 key,
                 digest,
-            } => {
-                self.read_barrier(false).await?;
-                let guard = self.handle.applied.read().expect("applied read");
-                let result = guard
-                    .catalog
-                    .admit(&stream, key.as_deref(), digest, now_ms());
-                Ok(ResponseBody::Admit(result))
+            } => Ok(ResponseBody::Admit(g.catalog.admit(
+                &stream,
+                key.as_deref(),
+                digest,
+                effective_now_ms(&g.catalog),
+            ))),
+            _ => unreachable!("non-read request"),
+        }
+    }
+
+    async fn cluster_op<T, R>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, NativeError>>) -> ConsensusMsg,
+        map: impl FnOnce(T) -> R,
+    ) -> Result<std::result::Result<R, ClusterOpError>> {
+        let (tx, rx) = oneshot::channel();
+        self.handle
+            .msg_tx
+            .send(make(tx))
+            .await
+            .map_err(|_| anyhow!("actor stopped"))?;
+        match rx.await.map_err(|_| anyhow!("op reply dropped"))? {
+            Ok(v) => {
+                self.invalidate_caches();
+                Ok(Ok(map(v)))
             }
-            Request::CheckpointOrphans(objects) => {
-                // Always verify fresh majority quorum before authorizing physical S3 deletion.
+            Err(NativeError::Invalid(message)) => Ok(Err(ClusterOpError {
+                status: 400,
+                message,
+            })),
+            Err(NativeError::Conflict(message)) => Ok(Err(ClusterOpError {
+                status: 409,
+                message,
+            })),
+            Err(other) => Err(other.into()),
+        }
+    }
+
+    pub(crate) async fn request(&self, req: Request) -> Result<ResponseBody> {
+        match req {
+            Request::Write(cmd) => Ok(ResponseBody::Write(self.propose(cmd).await?)),
+            Request::ClusterStatus => {
+                let mut now_ns = self.handle.elapsed_ns();
+                if !self.handle.is_active_leader_at(now_ns) {
+                    self.read_barrier(false).await?;
+                    now_ns = self.handle.elapsed_ns();
+                }
+                Ok(ResponseBody::ClusterStatus(self.cluster_status_at(now_ns)))
+            }
+            Request::TransferLeader { target_node_id } => {
+                let prev = self.handle.node_id;
+                let res = self
+                    .cluster_op(
+                        |tx| ConsensusMsg::TransferLeader(target_node_id, tx),
+                        |id| ClusterTransferResult {
+                            previous_leader_id: prev,
+                            new_leader_id: id,
+                        },
+                    )
+                    .await?;
+                Ok(ResponseBody::TransferLeader(res))
+            }
+            Request::TriggerSnapshot => {
+                self.read_barrier(false).await?;
+                let res = self
+                    .cluster_op(ConsensusMsg::TriggerSnapshot, |m| ClusterSnapshotResult {
+                        last_included_index: m.last_included_index,
+                        last_included_term: m.last_included_term,
+                        size: m.size,
+                    })
+                    .await?;
+                Ok(ResponseBody::TriggerSnapshot(res))
+            }
+            Request::MembershipChange(cc) => {
+                let res = self
+                    .cluster_op(
+                        |tx| ConsensusMsg::ConfChange(cc, tx),
+                        |membership| ClusterMembershipResult { membership },
+                    )
+                    .await?;
+                Ok(ResponseBody::MembershipChange(res))
+            }
+            Request::CheckpointOrphans(objs) => {
                 self.read_barrier(true).await?;
-                let guard = self.handle.applied.read().expect("applied read");
                 Ok(ResponseBody::CheckpointOrphans(
-                    guard.catalog.checkpoint_orphans(objects),
+                    self.handle
+                        .applied
+                        .read()
+                        .expect("applied read")
+                        .catalog
+                        .checkpoint_orphans(objs),
                 ))
+            }
+            read_req => {
+                self.read_barrier(false).await?;
+                self.serve_local_read(read_req)
+            }
+        }
+    }
+
+    async fn proxy_to_leader(&self, leader: &str, body: Bytes) -> Option<Response> {
+        match self.handle.transport.proxy_control(leader, body).await {
+            Ok((status, hint, body)) => {
+                let mut r =
+                    (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+                if let Ok(v) = HeaderValue::from_str(hint.as_deref().unwrap_or(leader)) {
+                    r.headers_mut().insert(HEADER_LEADER, v);
+                }
+                Some(r)
+            }
+            Err(e) => {
+                tracing::debug!(%e, %leader, "standby proxy failed");
+                None
             }
         }
     }
 
     pub(crate) async fn handle_http_control(&self, headers: HeaderMap, body: Bytes) -> Response {
-        let forwarded = headers.contains_key(HEADER_FORWARDED);
+        let (fwd, self_url) = (
+            headers.contains_key(HEADER_FORWARDED),
+            self.handle.self_url(),
+        );
         if !self.is_leader() {
-            if forwarded {
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
-            }
-            if let Some(leader) = self.leader_url()
-                && leader != self.handle.self_url
+            if self.handle.follower_reads
+                && !fwd
+                && let Ok(req) = serde_json::from_slice::<Request>(&body)
+                && matches!(
+                    req,
+                    Request::Pipeline(_)
+                        | Request::Status(_)
+                        | Request::Isolations(_)
+                        | Request::Isolation { .. }
+                        | Request::Admit { .. }
+                )
+                && self.try_follower_read_barrier().await
+                && let Ok(reply) = self.serve_local_read(req)
             {
-                return match self.handle.transport.proxy_control(&leader, body).await {
-                    Ok((status, resp_body)) => {
-                        let mut response = (
-                            status,
-                            [(header::CONTENT_TYPE, "application/json")],
-                            resp_body,
-                        )
-                            .into_response();
-                        if status.is_success()
-                            && let Ok(val) = HeaderValue::from_str(&leader)
-                        {
-                            response.headers_mut().insert(HEADER_LEADER, val);
-                        }
-                        response
-                    }
-                    Err(err) => {
-                        tracing::debug!(%err, %leader, "standby proxy to leader failed");
-                        StatusCode::SERVICE_UNAVAILABLE.into_response()
-                    }
-                };
+                let mut r = Json(reply).into_response();
+                if let Some(l) = self.leader_url()
+                    && let Ok(v) = HeaderValue::from_str(&l)
+                {
+                    r.headers_mut().insert(HEADER_LEADER, v);
+                }
+                return r;
             }
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            let hint = self.leader_url();
+            if !fwd
+                && let Some(l) = hint.as_deref()
+                && l != self_url.as_ref()
+                && let Some(r) = self.proxy_to_leader(l, body).await
+            {
+                return r;
+            }
+            return unavailable_with_hint(hint.as_deref());
         }
-
-        let req: Request = match serde_json::from_slice(&body) {
-            Ok(req) => req,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+        let Ok(req) = serde_json::from_slice::<Request>(&body) else {
+            return StatusCode::BAD_REQUEST.into_response();
         };
         match self.request(req).await {
             Ok(reply) => {
-                let mut response = Json(reply).into_response();
-                if let Ok(val) = HeaderValue::from_str(&self.handle.self_url) {
-                    response.headers_mut().insert(HEADER_LEADER, val);
+                let mut r = Json(reply).into_response();
+                if let Ok(v) = HeaderValue::from_str(&self_url) {
+                    r.headers_mut().insert(HEADER_LEADER, v);
                 }
-                response
+                r
             }
             Err(err) => {
-                if !forwarded
-                    && let Some(NativeError::NotLeader(Some(leader))) =
-                        err.downcast_ref::<NativeError>()
-                    && leader != &self.handle.self_url
-                    && let Ok((status, resp_body)) =
-                        self.handle.transport.proxy_control(leader, body).await
+                let hint = err
+                    .downcast_ref::<NativeError>()
+                    .and_then(|e| match e {
+                        NativeError::NotLeader(u) => u.clone(),
+                        _ => None,
+                    })
+                    .or_else(|| self.leader_url());
+                if !fwd
+                    && let Some(l) = hint.as_deref()
+                    && l != self_url.as_ref()
+                    && let Some(r) = self.proxy_to_leader(l, body).await
                 {
-                    let mut response = (
-                        status,
-                        [(header::CONTENT_TYPE, "application/json")],
-                        resp_body,
-                    )
-                        .into_response();
-                    if status.is_success()
-                        && let Ok(val) = HeaderValue::from_str(leader)
-                    {
-                        response.headers_mut().insert(HEADER_LEADER, val);
-                    }
-                    return response;
+                    return r;
                 }
-                tracing::debug!(%err, "native control request unavailable");
-                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                tracing::debug!(%err, "native control unavailable");
+                unavailable_with_hint(hint.as_deref())
             }
         }
     }
@@ -368,6 +693,8 @@ impl NativeControl {
             .route("/_meta/vote", post(handle_vote))
             .route("/_meta/append", post(handle_append))
             .route("/_meta/snapshot", post(handle_snapshot))
+            .route("/_meta/timeout_now", post(handle_timeout_now))
+            .route("/_meta/read_index", post(handle_read_index))
             .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
             .with_state(self.clone())
     }
@@ -380,27 +707,24 @@ impl NativeControl {
 
     #[cfg(test)]
     pub(crate) fn progress(&self) -> (u64, u64) {
-        let guard = self.handle.applied.read().expect("applied read");
-        (guard.last_applied, guard.snapshot_index)
+        let g = self.handle.applied.read().expect("applied read");
+        (g.last_applied, g.snapshot_index)
     }
 
     pub(crate) async fn reconcile(self, mut stop: watch::Receiver<bool>) {
-        let mut interval = time::interval(Duration::from_millis(100));
-        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut iv = time::interval(Duration::from_millis(100));
+        iv.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         while !*stop.borrow() {
-            tokio::select! {
-                _ = stop.changed() => break,
-                _ = interval.tick() => {}
-            }
+            tokio::select! { _ = stop.changed() => break, _ = iv.tick() => {} }
             if !self.is_leader() {
                 continue;
             }
             let due = {
-                let guard = self.handle.applied.read().expect("applied read");
-                guard.catalog.needs_reconcile(now_ms())
+                let g = self.handle.applied.read().expect("applied read");
+                g.catalog.needs_reconcile(effective_now_ms(&g.catalog))
             };
-            if due && let Err(err) = self.propose(Command::Reconcile { now: 0 }).await {
-                tracing::debug!(%err, "native reconcile will retry");
+            if due && let Err(e) = self.propose(Command::Reconcile { now: 0 }).await {
+                tracing::debug!(%e, "reconcile retry");
             }
         }
     }
@@ -410,8 +734,8 @@ impl NativeControl {
             return Ok(());
         }
         let due = {
-            let guard = self.handle.applied.read().expect("applied read");
-            guard.catalog.checkpoint_due(now_ms())
+            let g = self.handle.applied.read().expect("applied read");
+            g.catalog.checkpoint_due(effective_now_ms(&g.catalog))
         };
         if due {
             self.propose(Command::CheckpointBarrier {
@@ -425,185 +749,165 @@ impl NativeControl {
 
     pub(crate) async fn pending_manifest_streams(&self) -> Result<Vec<String>> {
         self.read_barrier(false).await?;
-        let guard = self.handle.applied.read().expect("applied read");
-        Ok(guard.catalog.pending_manifest_streams())
+        Ok(self
+            .handle
+            .applied
+            .read()
+            .expect("applied read")
+            .catalog
+            .pending_manifest_streams())
     }
 
     pub(crate) async fn pending_manifest(&self, stream: &str) -> Result<Option<Arc<Manifest>>> {
         self.read_barrier(false).await?;
-        let guard = self.handle.applied.read().expect("applied read");
-        Ok(guard.catalog.pending_manifest(stream).cloned())
+        Ok(self
+            .handle
+            .applied
+            .read()
+            .expect("applied read")
+            .catalog
+            .pending_manifest(stream)
+            .cloned())
     }
 }
 
-async fn handle_vote(
-    State(control): State<NativeControl>,
-    Json(req): Json<VoteRequest>,
+fn unavailable_with_hint(leader: Option<&str>) -> Response {
+    let mut r = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    if let Some(u) = leader
+        && let Ok(v) = HeaderValue::from_str(u)
+    {
+        r.headers_mut().insert(HEADER_LEADER, v);
+    }
+    r
+}
+
+async fn dispatch_rpc<R: Serialize>(
+    c: &NativeControl,
+    f: impl FnOnce(oneshot::Sender<R>) -> ConsensusMsg,
 ) -> Response {
     let (tx, rx) = oneshot::channel();
-    if control
-        .handle
-        .msg_tx
-        .send(ConsensusMsg::Vote(req, tx))
-        .await
-        .is_err()
-    {
+    if c.handle.msg_tx.send(f(tx)).await.is_err() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     match rx.await {
-        Ok(resp) => Json(resp).into_response(),
+        Ok(r) => Json(r).into_response(),
         Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
+async fn handle_vote(State(c): State<NativeControl>, Json(r): Json<VoteRequest>) -> Response {
+    dispatch_rpc(&c, |tx| ConsensusMsg::Vote(r, tx)).await
+}
+async fn handle_timeout_now(
+    State(c): State<NativeControl>,
+    Json(r): Json<TimeoutNowRequest>,
+) -> Response {
+    dispatch_rpc(&c, |tx| ConsensusMsg::TimeoutNow(r, tx)).await
+}
+async fn handle_read_index(
+    State(c): State<NativeControl>,
+    Json(r): Json<ReadIndexRequest>,
+) -> Response {
+    dispatch_rpc(&c, |tx| {
+        ConsensusMsg::RemoteReadIndex(r.cluster_id.to_string(), tx)
+    })
+    .await
+}
+
 async fn handle_append(
-    State(control): State<NativeControl>,
+    State(c): State<NativeControl>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let req: AppendRequest = if headers
+    let dec;
+    let sl: &[u8] = if headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("zstd"))
     {
-        let decoded = match wal_format::zstd_decompress(&body, 64 * 1024 * 1024) {
-            Ok(bytes) => bytes,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-        };
-        match serde_json::from_slice(&decoded) {
-            Ok(req) => req,
+        match wal_format::zstd_decompress(&body, 64 * 1024 * 1024) {
+            Ok(b) => {
+                dec = b;
+                &dec
+            }
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         }
     } else {
-        match serde_json::from_slice(&body) {
-            Ok(req) => req,
-            Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-        }
+        &body
     };
-    let (tx, rx) = oneshot::channel();
-    if control
-        .handle
-        .msg_tx
-        .send(ConsensusMsg::Append(req, tx))
-        .await
-        .is_err()
-    {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    match rx.await {
-        Ok(resp) => Json(resp).into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-    }
+    let Ok(req) = serde_json::from_slice::<AppendRequest>(sl) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    dispatch_rpc(&c, |tx| ConsensusMsg::Append(req, tx)).await
 }
 
 async fn handle_snapshot(
-    State(control): State<NativeControl>,
+    State(c): State<NativeControl>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let parse_req = || -> Result<SnapshotChunkRequest> {
-        let header_str = |name: &'static str| -> Result<&str> {
+    let parse = || -> Result<SnapshotChunkRequest> {
+        let h = |k| {
             headers
-                .get(name)
+                .get(k)
                 .and_then(|v| v.to_str().ok())
-                .with_context(|| format!("missing header {name}"))
+                .with_context(|| format!("missing {k}"))
         };
         Ok(SnapshotChunkRequest {
-            cluster_id: header_str("x-meta-cluster")?.to_owned(),
-            term: header_str("x-meta-term")?.parse()?,
-            leader_id: header_str("x-meta-leader-id")?.parse()?,
-            leader_url: header_str("x-meta-leader-url")?.to_owned(),
+            cluster_id: Arc::from(h("x-meta-cluster")?),
+            term: h("x-meta-term")?.parse()?,
+            leader_id: h("x-meta-leader-id")?.parse()?,
+            leader_url: Arc::from(h("x-meta-leader-url")?),
             meta: SnapshotMeta {
-                last_included_index: header_str("x-meta-snap-index")?.parse()?,
-                last_included_term: header_str("x-meta-snap-term")?.parse()?,
-                size: header_str("x-meta-snap-size")?.parse()?,
-                sha256: hex_decode_32(header_str("x-meta-snap-sha256")?)?,
+                last_included_index: h("x-meta-snap-index")?.parse()?,
+                last_included_term: h("x-meta-snap-term")?.parse()?,
+                size: h("x-meta-snap-size")?.parse()?,
+                sha256: hex_decode_32(h("x-meta-snap-sha256")?)?,
+                membership: serde_json::from_str(h("x-meta-snap-membership")?)?,
             },
-            offset: header_str("x-meta-offset")?.parse()?,
+            offset: h("x-meta-offset")?.parse()?,
             data: body.to_vec(),
-            done: header_str("x-meta-done")? == "1",
+            done: h("x-meta-done")? == "1",
         })
     };
-    let req = match parse_req() {
-        Ok(req) => req,
-        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
-    };
-    let (tx, rx) = oneshot::channel();
-    if control
-        .handle
-        .msg_tx
-        .send(ConsensusMsg::SnapshotChunk(req, tx))
-        .await
-        .is_err()
-    {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
-    match rx.await {
-        Ok(resp) => Json(resp).into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    match parse() {
+        Ok(req) => dispatch_rpc(&c, |tx| ConsensusMsg::SnapshotChunk(req, tx)).await,
+        Err(_) => StatusCode::BAD_REQUEST.into_response(),
     }
 }
 
-async fn metrics(State(control): State<NativeControl>) -> Response {
-    let (body, ok) = {
-        let view = control
-            .handle
-            .view
-            .read()
-            .expect("leader view read")
-            .clone();
-        let leader = view.is_active_leader();
-        let guard = control.handle.applied.read().expect("applied read");
-        let now = now_ms().max(guard.catalog.pg_clock());
-        let demand = guard.catalog.demand(now);
-        let mut body = format!(
-            concat!(
-                "# TYPE rustflux_worker_demand gauge\n",
-                "rustflux_worker_demand{{lane=\"raw\"}} {}\nrustflux_worker_demand{{lane=\"compute\"}} {}\n",
-                "# TYPE rustflux_warm_slots gauge\nrustflux_warm_slots {}\n",
-                "# TYPE rustflux_warm_pool_target gauge\nrustflux_warm_pool_target {}\n",
-                "# TYPE rustflux_maintenance_leader gauge\nrustflux_maintenance_leader {}\n",
-                "# TYPE rustflux_native_term gauge\nrustflux_native_term {}\n",
-                "# TYPE rustflux_native_applied_index gauge\nrustflux_native_applied_index {}\n",
-                "# TYPE rustflux_native_snapshot_index gauge\nrustflux_native_snapshot_index {}\n",
-            ),
-            demand.raw,
-            demand.compute,
-            demand.warm_slots,
-            demand.warm_target,
-            u8::from(leader),
-            view.term,
-            guard.last_applied,
-            guard.snapshot_index,
-        );
-        guard.catalog.write_window_metrics(&mut body, now);
-        (body, leader || view.has_fresh_leader())
-    };
-    if ok {
-        ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response()
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE.into_response()
+async fn metrics(State(c): State<NativeControl>) -> Response {
+    match c.render_metrics_body() {
+        Some(body) => ([(header::CONTENT_TYPE, "text/plain; version=0.0.4")], body).into_response(),
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use crate::{Admission, Client, Control, Lane, Part, Pipeline, Sink};
 
-    fn test_pipeline() -> Pipeline {
-        Pipeline {
-            shards: 1,
-            parallelism: 1,
-            autoscale: false,
-            idle_suspend_ms: None,
-            max_backlog_bytes: 1024 * 1024,
-            window_budget: Default::default(),
-            max_state_bytes: crate::default_state_bytes(),
-            raw: Some(Sink::Object {
-                prefix: "raw".into(),
+    fn cfg_cmd(stream: &str) -> Command {
+        Command::Configure {
+            stream: stream.into(),
+            now: None,
+            check_pending_routes: true,
+            pipeline: Box::new(Pipeline {
+                shards: 1,
+                parallelism: 1,
+                autoscale: false,
+                idle_suspend_ms: None,
+                max_backlog_bytes: 1024 * 1024,
+                window_budget: Default::default(),
+                max_state_bytes: crate::default_state_bytes(),
+                raw: Some(Sink::Object {
+                    prefix: "raw".into(),
+                }),
+                compute: None,
             }),
-            compute: None,
         }
     }
 
@@ -631,88 +935,16 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn single_node_persists_catalog_across_restart() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("rf_single_{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir)?;
-        let token = "test-internal-token-123456";
-        let url = "http://127.0.0.1:18080".to_owned();
-
-        {
-            let node = Control::open_native(NativeOptions::single(
-                dir.clone(),
-                url.clone(),
-                token.into(),
-            ))
-            .await?;
-            assert!(node.is_leader());
-            assert!(node.ready().await.is_ok());
-
-            let ResponseBody::Write(Reply::Pipeline(view)) = node
-                .request(Request::Write(Command::Configure {
-                    stream: "logs".into(),
-                    pipeline: Box::new(test_pipeline()),
-                    now: None,
-                    check_pending_routes: true,
-                }))
-                .await?
-            else {
-                anyhow::bail!("configure failed");
-            };
-            let Ok(view) = *view else {
-                anyhow::bail!("configure returned problem");
-            };
-            assert_eq!(view.revision, 1);
-
-            let wal = format!("wal/{}", uuid::Uuid::now_v7());
-            assert!(matches!(
-                node.request(Request::Write(Command::Prepare {
-                    object: wal.clone(),
-                    now: 0,
-                }))
-                .await?,
-                ResponseBody::Write(Reply::Unit(Ok(())))
-            ));
-            let ResponseBody::Write(Reply::Commit(Ok(receipts))) = node
-                .request(Request::Write(Command::Commit {
-                    object: wal,
-                    parts: vec![test_part("logs", "k-1")],
-                    now: 0,
-                    limits: Default::default(),
-                }))
-                .await?
-            else {
-                anyhow::bail!("commit failed");
-            };
-            assert_eq!(receipts[0].as_ref().unwrap().seq_end, 3);
-        }
-
-        // Brief yield so consensus actor drop releases the directory lock cleanly.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        let reopened =
-            Control::open_native(NativeOptions::single(dir.clone(), url, token.into())).await?;
-        assert!(reopened.is_leader());
-        let ResponseBody::Status(status) = reopened.request(Request::Status("logs".into())).await?
-        else {
-            anyhow::bail!("expected status");
-        };
-        assert_eq!(status.context("missing stream")?.high_watermark, 3);
-        let ResponseBody::Admit(Ok(Admission::Duplicate(dup))) = reopened
-            .request(Request::Admit {
-                stream: "logs".into(),
-                key: Some("k-1".into()),
-                digest: [7u8; 32],
-            })
-            .await?
-        else {
-            anyhow::bail!("expected persisted duplicate receipt");
-        };
-        assert_eq!(dup.seq_end, 3);
-
-        drop(reopened);
-        let _ = std::fs::remove_dir_all(&dir);
-        Ok(())
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rf_{tag}_{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn free_addr() -> std::net::SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
     }
 
     struct ClusterNode {
@@ -728,169 +960,125 @@ mod tests {
         async fn start(
             &mut self,
             peers: &BTreeMap<NodeId, String>,
-            token: &str,
-            snap_logs: u64,
+            tok: &str,
+            snap: u64,
+            join: bool,
+            fr: bool,
         ) -> Result<()> {
-            let control = Control::open_native(NativeOptions {
+            let ctrl = Control::open_native(NativeOptions {
                 node_id: self.id,
+                self_url: self.url.clone(),
                 peers: peers.clone(),
+                cluster_id: None,
+                join_mode: join,
+                follower_reads: fr,
                 data_dir: self.dir.clone(),
-                internal_token: token.to_owned(),
-                snapshot_logs: snap_logs,
+                internal_token: tok.to_owned(),
+                snapshot_logs: snap,
+                tls: None,
             })
             .await?;
-            let router = control.router().merge(control.metrics_router());
-            let listener = tokio::net::TcpListener::bind(self.addr).await?;
-            let server = tokio::spawn(async move {
-                let _ = axum::serve(listener, router).await;
-            });
-            self.control = Some(control);
-            self.server = Some(server);
+            let router = ctrl.router().merge(ctrl.metrics_router());
+            let l = tokio::net::TcpListener::bind(self.addr).await?;
+            self.server = Some(tokio::spawn(async move {
+                let _ = axum::serve(l, router).await;
+            }));
+            self.control = Some(ctrl);
             Ok(())
         }
-
-        fn stop(&mut self) {
-            if let Some(srv) = self.server.take() {
-                srv.abort();
+        async fn stop(&mut self) {
+            if let Some(s) = self.server.take() {
+                s.abort();
             }
-            self.control = None;
+            if let Some(c) = self.control.take() {
+                c.shutdown().await;
+            }
         }
     }
 
-    async fn spawn_3node(
+    async fn spawn_cluster(
         name: &str,
-        snap_logs: u64,
+        n: usize,
+        snap: u64,
+        fr: bool,
     ) -> Result<(Vec<ClusterNode>, BTreeMap<NodeId, String>, String)> {
-        let token = "native-cluster-test-token-123456".to_owned();
-        let mut listeners = Vec::new();
-        for _ in 0..3 {
-            listeners.push(std::net::TcpListener::bind("127.0.0.1:0")?);
-        }
-        let addrs: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
-        drop(listeners);
-
-        let mut peers = BTreeMap::new();
-        let mut nodes = Vec::new();
-        for (idx, addr) in addrs.into_iter().enumerate() {
-            let id = (idx + 1) as u64;
-            let url = format!("http://{addr}");
+        let tok = "native-cluster-test-token-123456".to_owned();
+        let ls: Vec<_> = (0..n)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .collect::<std::io::Result<_>>()?;
+        let addrs: Vec<_> = ls.iter().map(|l| l.local_addr().unwrap()).collect();
+        drop(ls);
+        let (mut peers, mut nodes) = (BTreeMap::new(), Vec::new());
+        for (i, addr) in addrs.into_iter().enumerate() {
+            let (id, url) = ((i + 1) as u64, format!("http://{addr}"));
             peers.insert(id, url.clone());
-            let dir =
-                std::env::temp_dir().join(format!("rf_{name}_n{id}_{}", uuid::Uuid::now_v7()));
-            std::fs::create_dir_all(&dir)?;
             nodes.push(ClusterNode {
                 id,
                 addr,
                 url,
-                dir,
+                dir: tmp_dir(&format!("{name}_n{id}")),
                 control: None,
                 server: None,
             });
         }
         for node in &mut nodes {
-            node.start(&peers, &token, snap_logs).await?;
+            node.start(&peers, &tok, snap, false, fr).await?;
         }
-        Ok((nodes, peers, token))
+        Ok((nodes, peers, tok))
+    }
+
+    async fn cleanup(nodes: &mut [ClusterNode]) {
+        for n in nodes {
+            n.stop().await;
+            let _ = std::fs::remove_dir_all(&n.dir);
+        }
+    }
+
+    async fn wait_until<F, Fut>(secs: u64, msg: &str, mut f: F) -> Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(secs);
+        while !f().await {
+            anyhow::ensure!(tokio::time::Instant::now() < dl, "{msg}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
     }
 
     async fn wait_leader(nodes: &[ClusterNode]) -> Result<usize> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let dl = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(pos) = nodes
+            if let Some(p) = nodes
                 .iter()
                 .position(|n| n.control.as_ref().is_some_and(Control::is_leader))
             {
-                return Ok(pos);
+                return Ok(p);
             }
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("timed out waiting for native leader election");
-            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < dl,
+                "timed out waiting for leader"
+            );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
-    #[tokio::test]
-    async fn three_node_cluster_elects_proxies_replicates_and_fails_over() -> Result<()> {
-        let (mut nodes, peers, token) = spawn_3node("failover", DEFAULT_SNAPSHOT_LOGS).await?;
-        let leader_idx = wait_leader(&nodes).await?;
-        let follower_idx = (leader_idx + 1) % 3;
-        let leader_url = nodes[leader_idx].url.clone();
-        let follower_url = nodes[follower_idx].url.clone();
-
-        // Wait briefly for the follower to observe leader_url via heartbeat.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while nodes[follower_idx]
-            .control
-            .as_ref()
-            .unwrap()
-            .ready()
-            .await
-            .is_err()
-        {
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("follower never became ready");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        let http = reqwest::Client::new();
-        // 1. Send Configure directly to the Follower: must transparently proxy to Leader and emit X-RustFlux-Leader.
-        let cfg_req = Request::Write(Command::Configure {
-            stream: "orders".into(),
-            pipeline: Box::new(test_pipeline()),
-            now: None,
-            check_pending_routes: true,
-        });
-        let resp = http
-            .post(format!("{follower_url}/_control"))
-            .bearer_auth(&token)
-            .json(&cfg_req)
-            .send()
-            .await?;
-        assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get(HEADER_LEADER)
-                .and_then(|v| v.to_str().ok()),
-            Some(leader_url.as_str())
-        );
-        let body: ResponseBody = resp.json().await?;
-        assert!(matches!(
-            body,
-            ResponseBody::Write(Reply::Pipeline(ref view))
-                if matches!(view.as_ref(), Ok(v) if v.revision == 1)
-        ));
-
-        // 2. Single-hop forwarding guard: Follower MUST reject requests already marked forwarded.
-        let loop_resp = http
-            .post(format!("{follower_url}/_control"))
-            .bearer_auth(&token)
-            .header(HEADER_FORWARDED, "1")
-            .json(&Request::Status("orders".into()))
-            .send()
-            .await?;
-        assert_eq!(loop_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
-
-        // 3. Use Client across all 3 URLs for Prepare, Commit, Claim, Renew, Complete, and CheckpointOrphans.
-        let client = Client::new(
-            http.clone(),
-            peers.values().cloned().collect(),
-            token.clone(),
-        );
-        let wal1 = format!("wal/{}", uuid::Uuid::now_v7());
+    async fn commit_one(client: &Client, stream: &str, key: &str) -> Result<(String, u64)> {
+        let wal = format!("wal/{}", uuid::Uuid::now_v7());
         assert!(matches!(
             client
                 .write(Command::Prepare {
-                    object: wal1.clone(),
+                    object: wal.clone(),
                     now: 0
                 })
                 .await?,
             Reply::Unit(Ok(()))
         ));
-        let Reply::Commit(Ok(receipts)) = client
+        let Reply::Commit(Ok(r)) = client
             .write(Command::Commit {
-                object: wal1.clone(),
-                parts: vec![test_part("orders", "k-1")],
+                object: wal.clone(),
+                parts: vec![test_part(stream, key)],
                 now: 0,
                 limits: Default::default(),
             })
@@ -898,8 +1086,134 @@ mod tests {
         else {
             anyhow::bail!("commit failed");
         };
-        assert_eq!(receipts[0].as_ref().unwrap().seq_end, 3);
+        Ok((wal, r[0].as_ref().unwrap().seq_end))
+    }
 
+    async fn post_ctrl(
+        http: &reqwest::Client,
+        url: &str,
+        tok: &str,
+        req: &Request,
+    ) -> Result<ResponseBody> {
+        Ok(http
+            .post(format!("{url}/_control"))
+            .bearer_auth(tok)
+            .json(req)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    #[tokio::test]
+    async fn single_node_persists_catalog_across_graceful_shutdown_and_restart() -> Result<()> {
+        let (dir, tok, url) = (
+            tmp_dir("single"),
+            "test-internal-token-123456",
+            "http://127.0.0.1:18080".to_owned(),
+        );
+        {
+            let node =
+                Control::open_native(NativeOptions::single(dir.clone(), url.clone(), tok.into()))
+                    .await?;
+            assert!(node.is_leader() && node.ready().await.is_ok());
+            assert!(
+                matches!(node.request(Request::Write(cfg_cmd("logs"))).await?, ResponseBody::Write(Reply::Pipeline(v)) if matches!(*v, Ok(ref p) if p.revision == 1))
+            );
+            let wal = format!("wal/{}", uuid::Uuid::now_v7());
+            assert!(matches!(
+                node.request(Request::Write(Command::Prepare {
+                    object: wal.clone(),
+                    now: 0
+                }))
+                .await?,
+                ResponseBody::Write(Reply::Unit(Ok(())))
+            ));
+            let ResponseBody::Write(Reply::Commit(Ok(r))) = node
+                .request(Request::Write(Command::Commit {
+                    object: wal,
+                    parts: vec![test_part("logs", "k-1")],
+                    now: 0,
+                    limits: Default::default(),
+                }))
+                .await?
+            else {
+                anyhow::bail!("commit failed");
+            };
+            assert_eq!(r[0].as_ref().unwrap().seq_end, 3);
+            node.shutdown().await;
+        }
+        let re = Control::open_native(NativeOptions::single(dir.clone(), url, tok.into())).await?;
+        assert!(re.is_leader());
+        let ResponseBody::Status(st) = re.request(Request::Status("logs".into())).await? else {
+            anyhow::bail!("status");
+        };
+        assert_eq!(st.context("missing stream")?.high_watermark, 3);
+        assert!(
+            matches!(re.request(Request::Admit { stream: "logs".into(), key: Some("k-1".into()), digest: [7u8; 32] }).await?, ResponseBody::Admit(Ok(Admission::Duplicate(d))) if d.seq_end == 3)
+        );
+        re.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn three_node_cluster_elects_proxies_replicates_and_fails_over() -> Result<()> {
+        let (mut nodes, peers, tok) =
+            spawn_cluster("failover", 3, DEFAULT_SNAPSHOT_LOGS, false).await?;
+        let li = wait_leader(&nodes).await?;
+        let fi = (li + 1) % 3;
+        let (lurl, furl) = (nodes[li].url.clone(), nodes[fi].url.clone());
+        let fctrl = nodes[fi].control.clone().unwrap();
+        wait_until(5, "follower ready", || async {
+            fctrl.ready().await.is_ok()
+        })
+        .await?;
+
+        let http = reqwest::Client::new();
+        let resp = http
+            .post(format!("{furl}/_control"))
+            .bearer_auth(&tok)
+            .json(&Request::Write(cfg_cmd("orders")))
+            .send()
+            .await?;
+        assert_eq!(
+            (
+                resp.status(),
+                resp.headers()
+                    .get(HEADER_LEADER)
+                    .and_then(|v| v.to_str().ok())
+            ),
+            (reqwest::StatusCode::OK, Some(lurl.as_str()))
+        );
+        assert!(
+            matches!(resp.json::<ResponseBody>().await?, ResponseBody::Write(Reply::Pipeline(ref v)) if matches!(v.as_ref(), Ok(p) if p.revision == 1))
+        );
+
+        let lr = http
+            .post(format!("{furl}/_control"))
+            .bearer_auth(&tok)
+            .header(HEADER_FORWARDED, "1")
+            .json(&Request::Status("orders".into()))
+            .send()
+            .await?;
+        assert_eq!(
+            (
+                lr.status(),
+                lr.headers()
+                    .get(HEADER_LEADER)
+                    .and_then(|v| v.to_str().ok())
+            ),
+            (
+                reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                Some(lurl.as_str())
+            )
+        );
+
+        let client = Client::new(http, peers.values().cloned().collect(), tok);
+        let (wal1, seq) = commit_one(&client, "orders", "k-1").await?;
+        assert_eq!(seq, 3);
         let Reply::Work(work) = client
             .write(Command::Claim {
                 lane: Lane::Raw,
@@ -910,9 +1224,9 @@ mod tests {
             })
             .await?
         else {
-            anyhow::bail!("claim failed");
+            anyhow::bail!("claim");
         };
-        let work = work.context("expected leased work")?;
+        let work = work.context("work")?;
         assert!(matches!(
             client
                 .write(Command::Renew {
@@ -922,33 +1236,15 @@ mod tests {
                 .await?,
             Reply::Unit(Ok(()))
         ));
-        // CheckpointOrphans exercises the ReadIndex quorum barrier.
-        let ResponseBody::CheckpointOrphans(orphans) = client
-            .request(Request::CheckpointOrphans(vec![wal1.clone()]))
-            .await?
-        else {
-            anyhow::bail!("expected orphans response");
-        };
-        assert!(orphans.is_empty());
+        assert!(
+            matches!(client.request(Request::CheckpointOrphans(vec![wal1])).await?, ResponseBody::CheckpointOrphans(o) if o.is_empty())
+        );
 
-        // 4. Kill the active Leader and confirm automatic failover & zero data loss!
-        nodes[leader_idx].stop();
-        let new_leader_idx = wait_leader(&nodes).await?;
-        assert_ne!(new_leader_idx, leader_idx);
-
-        // Verify previous commit and receipt survived failover, and new writes commit on 2/3 quorum.
-        let ResponseBody::Admit(Ok(Admission::Duplicate(dup))) = client
-            .request(Request::Admit {
-                stream: "orders".into(),
-                key: Some("k-1".into()),
-                digest: [7u8; 32],
-            })
-            .await?
-        else {
-            anyhow::bail!("receipt lost across failover");
-        };
-        assert_eq!(dup.seq_end, 3);
-
+        nodes[li].stop().await;
+        assert_ne!(wait_leader(&nodes).await?, li);
+        assert!(
+            matches!(client.request(Request::Admit { stream: "orders".into(), key: Some("k-1".into()), digest: [7u8; 32] }).await?, ResponseBody::Admit(Ok(Admission::Duplicate(d))) if d.seq_end == 3)
+        );
         assert!(matches!(
             client
                 .write(Command::Complete {
@@ -957,179 +1253,179 @@ mod tests {
                     success: true,
                     checkpoint: None,
                     state_limit: None,
-                    failure: None,
+                    failure: None
                 })
                 .await?,
             Reply::Unit(Ok(()))
         ));
-
-        let ResponseBody::Status(status) = client.request(Request::Status("orders".into())).await?
+        let ResponseBody::Status(st) = client.request(Request::Status("orders".into())).await?
         else {
-            anyhow::bail!("expected status");
+            anyhow::bail!("status");
         };
-        let status = status.context("missing orders status")?;
-        assert_eq!((status.high_watermark, status.raw_cursor), (3, 3));
+        let st = st.context("orders")?;
+        assert_eq!((st.high_watermark, st.raw_cursor), (3, 3));
+        cleanup(&mut nodes).await;
+        Ok(())
+    }
 
-        for node in &mut nodes {
-            node.stop();
-            let _ = std::fs::remove_dir_all(&node.dir);
-        }
+    #[tokio::test]
+    async fn graceful_leadership_transfer_hands_off_fast_with_zero_data_loss() -> Result<()> {
+        let (mut nodes, peers, tok) = spawn_cluster("xfer", 3, DEFAULT_SNAPSHOT_LOGS, true).await?;
+        let li = wait_leader(&nodes).await?;
+        let ti = (li + 1) % 3;
+        let tid = nodes[ti].id;
+        let http = reqwest::Client::new();
+        let client = Client::new(http.clone(), peers.values().cloned().collect(), tok.clone());
+        assert!(matches!(client.write(cfg_cmd("xfer_s")).await?, Reply::Pipeline(v) if v.is_ok()));
+        assert!(
+            matches!(post_ctrl(&http, &nodes[ti].url, &tok, &Request::Status("xfer_s".into())).await?, ResponseBody::Status(s) if s.is_some())
+        );
+
+        let t0 = Instant::now();
+        let ResponseBody::TransferLeader(Ok(res)) = client
+            .request(Request::TransferLeader {
+                target_node_id: Some(tid),
+            })
+            .await?
+        else {
+            anyhow::bail!("xfer");
+        };
+        assert!(res.new_leader_id == tid && t0.elapsed() < Duration::from_millis(800));
+        let tctrl = nodes[ti].control.clone().unwrap();
+        wait_until(3, "target leader", || async { tctrl.is_leader() }).await?;
+        let ResponseBody::TriggerSnapshot(Ok(snap)) =
+            client.request(Request::TriggerSnapshot).await?
+        else {
+            anyhow::bail!("snap");
+        };
+        assert!(snap.last_included_index >= 1 && snap.size > 0);
+        cleanup(&mut nodes).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dynamic_membership_adds_learner_promotes_voter_and_removes_node() -> Result<()> {
+        let (mut nodes, peers, tok) = spawn_cluster("dyn_mem", 3, 128, false).await?;
+        let _ = wait_leader(&nodes).await?;
+        let client = Client::new(
+            reqwest::Client::new(),
+            peers.values().cloned().collect(),
+            tok.clone(),
+        );
+        assert!(matches!(client.write(cfg_cmd("dyn")).await?, Reply::Pipeline(v) if v.is_ok()));
+
+        let addr4 = free_addr();
+        let url4 = format!("http://{addr4}");
+        let mut n4 = ClusterNode {
+            id: 4,
+            addr: addr4,
+            url: url4.clone(),
+            dir: tmp_dir("dyn_n4"),
+            control: None,
+            server: None,
+        };
+        n4.start(&BTreeMap::new(), &tok, 128, true, false).await?;
+        let ResponseBody::MembershipChange(Ok(a)) = client
+            .request(Request::MembershipChange(ConfChange::AddLearner {
+                node_id: 4,
+                url: url4,
+            }))
+            .await?
+        else {
+            anyhow::bail!("add");
+        };
+        assert!(a.membership.is_learner(4));
+        wait_until(5, "learner 4 lag", || async {
+            matches!(client.request(Request::ClusterStatus).await, Ok(ResponseBody::ClusterStatus(cs))
+                if cs.native.as_ref().is_some_and(|n| n.peers.iter().any(|p| p.node_id == 4 && p.healthy && p.replication_lag == 0)))
+        }).await?;
+        let ResponseBody::MembershipChange(Ok(p)) = client
+            .request(Request::MembershipChange(ConfChange::PromoteVoter {
+                node_id: 4,
+            }))
+            .await?
+        else {
+            anyhow::bail!("promote");
+        };
+        assert!(p.membership.is_voter(4) && p.membership.voters.len() == 4);
+        let ResponseBody::MembershipChange(Ok(r)) = client
+            .request(Request::MembershipChange(ConfChange::RemoveNode {
+                node_id: 4,
+            }))
+            .await?
+        else {
+            anyhow::bail!("remove");
+        };
+        assert!(!r.membership.contains(4) && r.membership.voters.len() == 3);
+        n4.stop().await;
+        let _ = std::fs::remove_dir_all(&n4.dir);
+        cleanup(&mut nodes).await;
         Ok(())
     }
 
     #[tokio::test]
     async fn lagging_follower_catches_up_via_chunked_snapshot() -> Result<()> {
-        let (mut nodes, peers, token) = spawn_3node("snap_catchup", 128).await?;
-        let leader_idx = wait_leader(&nodes).await?;
-        let lagging_idx = (leader_idx + 2) % 3;
-        let survivor_idx = (leader_idx + 1) % 3;
-
-        // Take Node `lagging_idx` offline before committing enough ops to trigger compaction.
-        nodes[lagging_idx].stop();
+        let (mut nodes, peers, tok) = spawn_cluster("snap_catchup", 3, 128, false).await?;
+        let li = wait_leader(&nodes).await?;
+        let (si, lag) = ((li + 1) % 3, (li + 2) % 3);
+        nodes[lag].stop().await;
         let client = Client::new(
             reqwest::Client::new(),
-            vec![
-                nodes[leader_idx].url.clone(),
-                nodes[survivor_idx].url.clone(),
-            ],
-            token.clone(),
+            vec![nodes[li].url.clone(), nodes[si].url.clone()],
+            tok.clone(),
         );
-        assert!(matches!(
-            client
-                .write(Command::Configure {
-                    stream: "metrics".into(),
-                    pipeline: Box::new(test_pipeline()),
-                    now: None,
-                    check_pending_routes: true,
-                })
-                .await?,
-            Reply::Pipeline(ref view) if view.is_ok()
-        ));
+        assert!(matches!(client.write(cfg_cmd("metrics")).await?, Reply::Pipeline(v) if v.is_ok()));
         for i in 0..140u64 {
-            let wal = format!("wal/{}", uuid::Uuid::now_v7());
-            assert!(matches!(
-                client
-                    .write(Command::Prepare {
-                        object: wal.clone(),
-                        now: 0
-                    })
-                    .await?,
-                Reply::Unit(Ok(()))
-            ));
-            let Reply::Commit(Ok(res)) = client
-                .write(Command::Commit {
-                    object: wal,
-                    parts: vec![test_part("metrics", &format!("k-{i}"))],
-                    now: 0,
-                    limits: Default::default(),
-                })
-                .await?
-            else {
-                anyhow::bail!("commit {i} failed");
-            };
-            assert!(res[0].is_ok());
+            let _ = commit_one(&client, "metrics", &format!("k-{i}")).await?;
         }
+        let lctrl = nodes[li].control.clone().unwrap();
+        let _ = wait_until(5, "snapshot", || async {
+            lctrl.native_progress().is_some_and(|(_, s)| s >= 256)
+        })
+        .await;
 
-        // Wait briefly for the leader's second compaction snapshot to finish and prune segment 1.
-        let compact_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while nodes[leader_idx]
-            .control
-            .as_ref()
-            .and_then(Control::native_progress)
-            .is_none_or(|(_, snap)| snap < 256)
-        {
-            if tokio::time::Instant::now() >= compact_deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-
-        // Bring lagging node back online and wait for it to install the chunked snapshot and catch up.
-        nodes[lagging_idx].start(&peers, &token, 128).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let mut observed_snap = 0u64;
-        loop {
-            if let Some((applied, snap)) = nodes[lagging_idx]
-                .control
-                .as_ref()
-                .and_then(Control::native_progress)
-            {
-                observed_snap = snap;
-                if applied >= 280 && snap >= 128 {
-                    break;
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!(
-                    "lagging follower failed to catch up via chunked snapshot (snap={observed_snap})"
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        // Kill the original leader and verify the recovered node participates cleanly.
-        nodes[leader_idx].stop();
-        let new_leader = wait_leader(&nodes).await?;
-        assert!(new_leader == survivor_idx || new_leader == lagging_idx);
-
-        let verify_client = Client::new(
+        nodes[lag].start(&peers, &tok, 128, false, false).await?;
+        let fctrl = nodes[lag].control.clone().unwrap();
+        wait_until(10, "snapshot catchup", || async {
+            fctrl
+                .native_progress()
+                .is_some_and(|(a, s)| a >= 280 && s >= 128)
+        })
+        .await?;
+        nodes[li].stop().await;
+        let nl = wait_leader(&nodes).await?;
+        assert!(nl == si || nl == lag);
+        let vc = Client::new(
             reqwest::Client::new(),
-            vec![
-                nodes[survivor_idx].url.clone(),
-                nodes[lagging_idx].url.clone(),
-            ],
-            token,
+            vec![nodes[si].url.clone(), nodes[lag].url.clone()],
+            tok,
         );
-        let ResponseBody::Status(status) = verify_client
-            .request(Request::Status("metrics".into()))
-            .await?
-        else {
-            anyhow::bail!("expected status");
+        let ResponseBody::Status(st) = vc.request(Request::Status("metrics".into())).await? else {
+            anyhow::bail!("status");
         };
-        assert_eq!(status.context("missing stream")?.high_watermark, 140 * 3);
-
-        for node in &mut nodes {
-            node.stop();
-            let _ = std::fs::remove_dir_all(&node.dir);
-        }
+        assert_eq!(st.context("metrics")?.high_watermark, 140 * 3);
+        cleanup(&mut nodes).await;
         Ok(())
     }
 
     #[tokio::test]
     async fn idle_collect_skips_wal_writes() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("rf_idle_gc_{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = tmp_dir("idle_gc");
         let node = Control::open_native(NativeOptions::single(
             dir.clone(),
             "http://127.0.0.1:18089".into(),
             "test-idle-gc-token-123456".into(),
         ))
         .await?;
-        let ResponseBody::Write(Reply::Pipeline(view)) = node
-            .request(Request::Write(Command::Configure {
-                stream: "logs".into(),
-                pipeline: Box::new(test_pipeline()),
-                now: None,
-                check_pending_routes: true,
-            }))
-            .await?
-        else {
-            anyhow::bail!("configure failed");
-        };
-        assert!(view.is_ok());
-
-        let (applied_before, _) = node.native_progress().context("native progress")?;
-        for _ in 0..5 {
-            let (keys, more) = node.collect_page().await?;
-            assert!(keys.is_empty() && !more);
-        }
-        let (applied_after, _) = node.native_progress().context("native progress")?;
-        assert_eq!(
-            applied_after, applied_before,
-            "idle collect_page must not append to WAL"
+        assert!(
+            matches!(node.request(Request::Write(cfg_cmd("logs"))).await?, ResponseBody::Write(Reply::Pipeline(v)) if v.is_ok())
         );
-
-        drop(node);
+        let (before, _) = node.native_progress().context("progress")?;
+        for _ in 0..5 {
+            assert_eq!(node.collect_page().await?, (Vec::new(), false));
+        }
+        assert_eq!(node.native_progress().context("progress")?.0, before);
+        node.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -1137,40 +1433,41 @@ mod tests {
     #[tokio::test]
     async fn empty_heartbeat_does_not_commit_uncommitted_follower_suffix() -> Result<()> {
         use protocol::{AppendResponse, EntryPayload, LogEntry, derive_cluster_id};
-
-        let token = "raft-rule5-test-token-123456".to_owned();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        drop(listener);
-        let url_2 = format!("http://{addr}");
+        let (tok, addr) = ("raft-rule5-test-token-123456".to_owned(), free_addr());
+        let url2 = format!("http://{addr}");
         let peers = BTreeMap::from([
-            (1u64, "http://127.0.0.1:1".to_owned()),
-            (2u64, url_2.clone()),
-            (3u64, "http://127.0.0.1:2".to_owned()),
+            (1u64, "http://127.0.0.1:1".into()),
+            (2, url2.clone()),
+            (3, "http://127.0.0.1:2".into()),
         ]);
-        let cluster_id = derive_cluster_id(&peers);
-        let dir = std::env::temp_dir().join(format!("rf_rule5_{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir)?;
-
+        let cid: Arc<str> = Arc::from(derive_cluster_id(&peers));
         let mut node = ClusterNode {
             id: 2,
             addr,
-            url: url_2.clone(),
-            dir: dir.clone(),
+            url: url2.clone(),
+            dir: tmp_dir("rule5"),
             control: None,
             server: None,
         };
-        node.start(&peers, &token, DEFAULT_SNAPSHOT_LOGS).await?;
+        node.start(&peers, &tok, DEFAULT_SNAPSHOT_LOGS, false, false)
+            .await?;
 
         let http = reqwest::Client::new();
-        // Append entries 1 and 2 from term 1, committing ONLY index 1 (index 2 stays uncommitted).
-        let append1 = AppendRequest {
-            cluster_id: cluster_id.clone(),
+        let send = |req: &AppendRequest| {
+            http.post(format!("{url2}/_meta/append"))
+                .bearer_auth(&tok)
+                .json(req)
+                .send()
+        };
+        let r1: AppendResponse = send(&AppendRequest {
+            cluster_id: Arc::clone(&cid),
             term: 1,
             leader_id: 1,
-            leader_url: peers[&1].clone(),
+            leader_url: Arc::from(peers[&1].as_str()),
+            seq: 1,
             prev_log_index: 0,
             prev_log_term: 0,
+            leader_commit: 1,
             entries: vec![
                 Arc::new(LogEntry {
                     index: 1,
@@ -1180,143 +1477,154 @@ mod tests {
                 Arc::new(LogEntry {
                     index: 2,
                     term: 1,
-                    payload: EntryPayload::Command(Box::new(Command::Configure {
-                        stream: "uncommitted".into(),
-                        pipeline: Box::new(test_pipeline()),
-                        now: Some(100),
-                        check_pending_routes: true,
-                    })),
+                    payload: EntryPayload::Command(Box::new(cfg_cmd("uncommitted"))),
                 }),
             ],
-            leader_commit: 1,
-        };
-        let resp1: AppendResponse = http
-            .post(format!("{url_2}/_meta/append"))
-            .bearer_auth(&token)
-            .json(&append1)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        assert!(resp1.success);
-        assert_eq!(resp1.match_index, 2);
+        })
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+        assert!(r1.success && r1.match_index == 2);
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
             node.control.as_ref().unwrap().native_progress(),
             Some((1, 0))
         );
 
-        // New leader in term 2 sends an empty heartbeat anchored at prev_log_index=1 with
-        // leader_commit=2. Per Raft §5.3 Rule 5, the follower MUST report match_index=1 and MUST
-        // NOT commit/apply its stale uncommitted term-1 entry at index 2.
-        let hb = AppendRequest {
-            cluster_id,
+        let r2: AppendResponse = send(&AppendRequest {
+            cluster_id: cid,
             term: 2,
             leader_id: 3,
-            leader_url: peers[&3].clone(),
+            leader_url: Arc::from(peers[&3].as_str()),
+            seq: 2,
             prev_log_index: 1,
             prev_log_term: 1,
             entries: Vec::new(),
             leader_commit: 2,
-        };
-        let resp2: AppendResponse = http
-            .post(format!("{url_2}/_meta/append"))
-            .bearer_auth(&token)
-            .json(&hb)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        assert!(resp2.success);
-        assert_eq!(resp2.match_index, 1);
+        })
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+        assert!(r2.success && r2.match_index == 1);
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
             node.control.as_ref().unwrap().native_progress(),
-            Some((1, 0)),
-            "empty heartbeat must never commit an unverified local suffix"
+            Some((1, 0))
         );
-
-        node.stop();
-        let _ = std::fs::remove_dir_all(&dir);
+        node.stop().await;
+        let _ = std::fs::remove_dir_all(&node.dir);
         Ok(())
     }
 
     #[tokio::test]
     async fn leader_steps_down_on_quorum_loss_and_fails_stalled_writes() -> Result<()> {
-        let (mut nodes, _peers, _token) = spawn_3node("quorum_loss", DEFAULT_SNAPSHOT_LOGS).await?;
-        let leader_idx = wait_leader(&nodes).await?;
-        let follower_a = (leader_idx + 1) % 3;
-        let follower_b = (leader_idx + 2) % 3;
+        let (mut nodes, _, _) =
+            spawn_cluster("quorum_loss", 3, DEFAULT_SNAPSHOT_LOGS, false).await?;
+        let li = wait_leader(&nodes).await?;
+        nodes[(li + 1) % 3].stop().await;
+        nodes[(li + 2) % 3].stop().await;
+        let lctrl = nodes[li].control.clone().unwrap();
+        let c = lctrl.clone();
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio::spawn(async move { c.request(Request::Write(cfg_cmd("stalled"))).await }),
+        )
+        .await
+        .context("hung")??;
+        assert!(res.is_err());
+        wait_until(2, "step down", || async {
+            !lctrl.is_leader() && lctrl.ready().await.is_err()
+        })
+        .await?;
+        cleanup(&mut nodes).await;
+        Ok(())
+    }
 
-        // Partition the leader from the entire cluster by stopping both followers.
-        nodes[follower_a].stop();
-        nodes[follower_b].stop();
+    #[tokio::test]
+    async fn overview_cluster_status_and_rich_metrics_expose_peer_telemetry() -> Result<()> {
+        let (mut nodes, _, tok) =
+            spawn_cluster("console_reads", 5, DEFAULT_SNAPSHOT_LOGS, false).await?;
+        let li = wait_leader(&nodes).await?;
+        let fi = (li + 1) % 5;
+        let (lurl, furl) = (nodes[li].url.clone(), nodes[fi].url.clone());
+        let fctrl = nodes[fi].control.clone().unwrap();
+        wait_until(5, "follower ready", || async {
+            fctrl.ready().await.is_ok()
+        })
+        .await?;
+        assert!(
+            matches!(nodes[li].control.as_ref().unwrap().request(Request::Write(cfg_cmd("events"))).await?, ResponseBody::Write(Reply::Pipeline(v)) if matches!(*v, Ok(ref p) if p.revision == 1))
+        );
 
-        let leader_ctrl = nodes[leader_idx].control.clone().unwrap();
-        let stalled_write = tokio::spawn({
-            let ctrl = leader_ctrl.clone();
-            async move {
-                ctrl.request(Request::Write(Command::Configure {
-                    stream: "stalled".into(),
-                    pipeline: Box::new(test_pipeline()),
-                    now: None,
-                    check_pending_routes: true,
-                }))
-                .await
-            }
-        });
-
-        // Check-Quorum must step down the partitioned leader promptly (< 3s) and reject the
-        // stalled write without hanging for the 65s HTTP timeout.
-        let write_res = tokio::time::timeout(Duration::from_secs(3), stalled_write)
-            .await
-            .context("stalled write hung instead of failing fast on quorum loss")??;
-        assert!(write_res.is_err());
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while leader_ctrl.is_leader() || leader_ctrl.ready().await.is_ok() {
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("partitioned leader failed to step down and drop readiness");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        for node in &mut nodes {
-            node.stop();
-            let _ = std::fs::remove_dir_all(&node.dir);
-        }
+        let http = reqwest::Client::new();
+        let ResponseBody::Overview(ov) = post_ctrl(&http, &furl, &tok, &Request::Overview).await?
+        else {
+            anyhow::bail!("overview");
+        };
+        let n = ov.native.as_ref().context("native")?;
+        assert_eq!(
+            (
+                ov.backend,
+                ov.streams.len(),
+                n.role.as_str(),
+                n.voter_count,
+                n.quorum_size
+            ),
+            (MetadataBackend::Native, 1, "leader", 5, 3)
+        );
+        assert!(n.last_applied >= 1 && n.wal_disk_bytes > 0);
+        let lmet = http
+            .get(format!("{lurl}/_metrics"))
+            .bearer_auth(&tok)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        assert!(
+            lmet.contains("rustflux_native_quorum_healthy 1")
+                && lmet.contains("rustflux_native_peer_match_index{")
+                && lmet.contains("rustflux_native_wal_fsync_count_total ")
+        );
+        // Invariant I16 (CE-16): 5-node Follower MUST also report quorum_healthy == 1!
+        let fmet = http
+            .get(format!("{furl}/_metrics"))
+            .bearer_auth(&tok)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        assert!(
+            fmet.contains("rustflux_native_quorum_healthy 1"),
+            "5-node follower metrics: {fmet}"
+        );
+        cleanup(&mut nodes).await;
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "benchmark"]
     async fn bench_native_idle_claim_and_writes() -> Result<()> {
-        // 1. Single-node idle Claim concurrency (64 tasks x 1000 claims = 64,000 claims)
-        let dir = std::env::temp_dir().join(format!("rf_bench_single_{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = tmp_dir("bench_single");
         let node = Control::open_native(NativeOptions::single(
             dir.clone(),
             "http://127.0.0.1:18201".into(),
             "bench-token-123456".into(),
         ))
         .await?;
-        let _ = node
-            .request(Request::Write(Command::Configure {
-                stream: "logs".into(),
-                pipeline: Box::new(test_pipeline()),
-                now: None,
-                check_pending_routes: true,
-            }))
-            .await?;
+        let _ = node.request(Request::Write(cfg_cmd("logs"))).await?;
 
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let mut set = tokio::task::JoinSet::new();
         for w in 0..64usize {
             let n = node.clone();
             set.spawn(async move {
                 let tok = format!("w-{w}");
                 for _ in 0..1000 {
-                    let res = n
+                    let r = n
                         .request(Request::Write(Command::Claim {
                             lane: Lane::Raw,
                             token: tok.clone(),
@@ -1326,310 +1634,306 @@ mod tests {
                         }))
                         .await
                         .unwrap();
-                    assert!(matches!(res, ResponseBody::Write(Reply::Work(w)) if w.is_none()));
+                    assert!(matches!(r, ResponseBody::Write(Reply::Work(w)) if w.is_none()));
                 }
             });
         }
-        while let Some(res) = set.join_next().await {
-            res?;
+        while let Some(r) = set.join_next().await {
+            r?;
         }
-        let dt_idle = t0.elapsed();
+        let dt = t0.elapsed();
         eprintln!(
-            "BENCH native_idle_claim (64 tasks): 64000 ops in {:.2?} ({:.0} ops/s)",
-            dt_idle,
-            64_000.0 / dt_idle.as_secs_f64()
+            "BENCH native_idle_claim (64 tasks): 64000 ops in {dt:.2?} ({:.0} ops/s)",
+            64_000.0 / dt.as_secs_f64()
         );
 
-        // 2. Single-node durable concurrent writes (256 tasks x 16 = 4,096 durable Prepare writes)
-        let t1 = std::time::Instant::now();
-        let mut wset = tokio::task::JoinSet::new();
-        for t in 0..256usize {
-            let n = node.clone();
-            wset.spawn(async move {
-                for i in 0..16usize {
-                    let res = n
-                        .request(Request::Write(Command::Prepare {
-                            object: format!("wal/bench-s-{t}-{i}"),
-                            now: 0,
-                        }))
-                        .await
-                        .unwrap();
-                    assert!(matches!(res, ResponseBody::Write(Reply::Unit(Ok(())))));
-                }
-            });
-        }
-        while let Some(res) = wset.join_next().await {
-            res?;
-        }
-        let dt_single = t1.elapsed();
-        eprintln!(
-            "BENCH native_single_writes (256 concurrent): 4096 durable ops in {:.2?} ({:.0} ops/s)",
-            dt_single,
-            4096.0 / dt_single.as_secs_f64()
-        );
-        drop(node);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let _ = std::fs::remove_dir_all(&dir);
-
-        // 3. 3-node local-PVC cluster durable concurrent writes (128 tasks x 16 = 2,048 quorum writes)
-        let (mut nodes, _peers, _token) = spawn_3node("bench3", DEFAULT_SNAPSHOT_LOGS).await?;
-        let leader_idx = wait_leader(&nodes).await?;
-        let leader = nodes[leader_idx].control.clone().unwrap();
-        let t2 = std::time::Instant::now();
-        let mut cset = tokio::task::JoinSet::new();
-        for t in 0..128usize {
-            let n = leader.clone();
-            cset.spawn(async move {
-                for i in 0..16usize {
-                    let res = n
-                        .request(Request::Write(Command::Prepare {
-                            object: format!("wal/bench-3-{t}-{i}"),
-                            now: 0,
-                        }))
-                        .await
-                        .unwrap();
-                    assert!(matches!(res, ResponseBody::Write(Reply::Unit(Ok(())))));
-                }
-            });
-        }
-        while let Some(res) = cset.join_next().await {
-            res?;
-        }
-        let dt_cluster = t2.elapsed();
-        eprintln!(
-            "BENCH native_3node_writes (128 concurrent): 2048 quorum ops in {:.2?} ({:.0} ops/s)",
-            dt_cluster,
-            2048.0 / dt_cluster.as_secs_f64()
-        );
-        for node in &mut nodes {
-            node.stop();
-            let _ = std::fs::remove_dir_all(&node.dir);
+        for (label, tasks, target) in [
+            ("native_single_writes", 256usize, Some(node.clone())),
+            ("native_3node_writes", 128usize, None),
+        ] {
+            let (mut cluster, ctrl) = if let Some(c) = target {
+                (Vec::new(), c)
+            } else {
+                let (ns, _, _) = spawn_cluster("bench3", 3, DEFAULT_SNAPSHOT_LOGS, false).await?;
+                let l = ns[wait_leader(&ns).await?].control.clone().unwrap();
+                (ns, l)
+            };
+            let t1 = Instant::now();
+            let mut wset = tokio::task::JoinSet::new();
+            for t in 0..tasks {
+                let n = ctrl.clone();
+                wset.spawn(async move {
+                    for i in 0..16usize {
+                        let r = n
+                            .request(Request::Write(Command::Prepare {
+                                object: format!("wal/{label}-{t}-{i}"),
+                                now: 0,
+                            }))
+                            .await
+                            .unwrap();
+                        assert!(matches!(r, ResponseBody::Write(Reply::Unit(Ok(())))));
+                    }
+                });
+            }
+            while let Some(r) = wset.join_next().await {
+                r?;
+            }
+            let d = t1.elapsed();
+            let ops = (tasks * 16) as f64;
+            eprintln!(
+                "BENCH {label} ({tasks} concurrent): {} ops in {d:.2?} ({:.0} ops/s)",
+                tasks * 16,
+                ops / d.as_secs_f64()
+            );
+            if cluster.is_empty() {
+                node.shutdown().await;
+                let _ = std::fs::remove_dir_all(&dir);
+            } else {
+                cleanup(&mut cluster).await;
+            }
         }
         Ok(())
     }
 
+    /// Regression for CE-17 (A1): an uncommitted RemoveNode in WAL that shrinks a multi-voter
+    /// cluster down to a single voter MUST NOT be unilaterally committed/applied on restart.
     #[tokio::test]
-    async fn overview_pipeline_and_isolations_work_on_native_and_via_follower_proxy() -> Result<()>
-    {
-        let (mut nodes, _peers, token) =
-            spawn_3node("console_reads", DEFAULT_SNAPSHOT_LOGS).await?;
-        let leader_idx = wait_leader(&nodes).await?;
-        let follower_idx = (leader_idx + 1) % 3;
-        let follower_url = nodes[follower_idx].url.clone();
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while nodes[follower_idx]
-            .control
-            .as_ref()
-            .unwrap()
-            .ready()
-            .await
-            .is_err()
+    async fn uncommitted_self_shrink_does_not_auto_commit_on_restart() -> Result<()> {
+        let dir = tmp_dir("ce17_restart");
+        let peers = BTreeMap::from([
+            (1u64, "http://127.0.0.1:19991".to_owned()),
+            (2u64, "http://127.0.0.1:19992".to_owned()),
+        ]);
+        let cid = protocol::derive_cluster_id(&peers);
         {
-            if tokio::time::Instant::now() >= deadline {
-                anyhow::bail!("follower never became ready");
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut store = storage::LocalStore::open(&dir, 1, Some(&cid), false)?;
+            let shrunk = Membership::from_voters(peers.clone())
+                .apply_change(1, &ConfChange::RemoveNode { node_id: 2 })?;
+            store.append_entries(&[
+                Arc::new(protocol::LogEntry {
+                    index: 1,
+                    term: 1,
+                    payload: protocol::EntryPayload::ConfChange(shrunk),
+                }),
+                Arc::new(protocol::LogEntry {
+                    index: 2,
+                    term: 1,
+                    payload: protocol::EntryPayload::Command(Box::new(cfg_cmd("uncommitted"))),
+                }),
+            ])?;
         }
-
-        let leader = nodes[leader_idx].control.as_ref().unwrap();
-        let ResponseBody::Write(Reply::Pipeline(view)) = leader
-            .request(Request::Write(Command::Configure {
-                stream: "events".into(),
-                pipeline: Box::new(test_pipeline()),
-                now: None,
-                check_pending_routes: true,
-            }))
-            .await?
-        else {
-            anyhow::bail!("configure failed");
-        };
-        assert_eq!((*view).unwrap().revision, 1);
-
-        let http = reqwest::Client::new();
-        let overview_resp: ResponseBody = http
-            .post(format!("{follower_url}/_control"))
-            .bearer_auth(&token)
-            .json(&Request::Overview)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let ResponseBody::Overview(overview) = overview_resp else {
-            anyhow::bail!("expected overview response");
-        };
-        assert_eq!(overview.backend, MetadataBackend::Native);
-        assert_eq!(overview.streams.len(), 1);
-        assert_eq!(overview.streams[0].stream_id, "events");
-        let native = overview
-            .native
-            .as_ref()
-            .context("expected native cluster info")?;
-        assert_eq!(native.role, "leader");
-        assert_eq!(native.peer_count, 3);
-        assert!(native.last_applied >= 1);
-
-        let pipe_resp: ResponseBody = http
-            .post(format!("{follower_url}/_control"))
-            .bearer_auth(&token)
-            .json(&Request::Pipeline("events".into()))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        let ResponseBody::Pipeline(pipe) = pipe_resp else {
-            anyhow::bail!("expected pipeline response");
-        };
-        let pipe = (*pipe).context("missing configured pipeline")?;
-        assert_eq!(pipe.revision, 1);
-        assert_eq!(pipe.pipeline.shards, 1);
-
-        let iso_resp: ResponseBody = http
-            .post(format!("{follower_url}/_control"))
-            .bearer_auth(&token)
-            .json(&Request::Isolations("events".into()))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        assert!(matches!(iso_resp, ResponseBody::Isolations(Some(items)) if items.is_empty()));
-
-        let missing_resp: ResponseBody = http
-            .post(format!("{follower_url}/_control"))
-            .bearer_auth(&token)
-            .json(&Request::Isolations("unknown".into()))
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?;
-        assert!(matches!(missing_resp, ResponseBody::Isolations(None)));
-
-        for node in &mut nodes {
-            node.stop();
-            let _ = std::fs::remove_dir_all(&node.dir);
-        }
+        let node = NativeControl::open(NativeOptions {
+            node_id: 1,
+            self_url: peers[&1].clone(),
+            peers,
+            cluster_id: Some(cid),
+            join_mode: false,
+            follower_reads: false,
+            data_dir: dir.clone(),
+            internal_token: "ce17-test-token-123456".into(),
+            snapshot_logs: DEFAULT_SNAPSHOT_LOGS,
+            tls: None,
+        })
+        .await?;
+        assert_eq!(node.progress().0, 0);
+        assert!(!node.is_leader());
+        node.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
     #[tokio::test]
     #[ignore = "benchmark"]
-    async fn bench_native_overview_64x64_uncached_vs_cached() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("rf_bench_ov_{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir)?;
-        let ctrl = NativeControl::open(NativeOptions::single(
+    async fn bench_native_hot_paths() -> Result<()> {
+        use super::core::CoreInput;
+        use axum::body::to_bytes;
+        fn report(name: &str, n: u64, d: Duration) {
+            eprintln!(
+                "HOTPATH {name}: {n} ops in {d:.2?} ({:.2} ns/op, {:.0} ops/s)",
+                d.as_nanos() as f64 / n as f64,
+                n as f64 / d.as_secs_f64()
+            );
+        }
+        let ok_app = |seq, m| {
+            Ok(protocol::AppendResponse {
+                term: 2,
+                seq,
+                success: true,
+                match_index: m,
+                ..Default::default()
+            })
+        };
+        let ok_v = |term| {
+            Ok(protocol::VoteResponse {
+                term,
+                vote_granted: true,
+            })
+        };
+        let peers: BTreeMap<NodeId, String> = (1..=3)
+            .map(|i| (i, format!("http://127.0.0.1:900{i}")))
+            .collect();
+        let (mut c, mut acts) = core::RaftCore::new(core::CoreInit {
+            self_id: 1,
+            self_url: peers[&1].clone(),
+            cluster_id: Some("bench-cid".into()),
+            base_membership: Membership::from_voters(peers),
+            hard_state: protocol::HardState {
+                current_term: 1,
+                voted_for: Some(1),
+            },
+            initial_clock_ms: 1000,
+            snapshot_logs: 1_000_000,
+            now_ms: 1000,
+            ..Default::default()
+        });
+        c.step(&mut acts, 2000, 0, CoreInput::ElectionTimeout);
+        c.step(&mut acts, 2005, 0, CoreInput::VoteResp(true, 2, 2, ok_v(1)));
+        c.step(
+            &mut acts,
+            2006,
+            0,
+            CoreInput::HardStateSaved(1, Ok((0, 0, true))),
+        );
+        c.step(
+            &mut acts,
+            2010,
+            0,
+            CoreInput::VoteResp(false, 2, 2, ok_v(2)),
+        );
+        c.step(&mut acts, 2011, 0, CoreInput::LocalWalFlushed(2, 1, 2011));
+        c.step(
+            &mut acts,
+            2012,
+            0,
+            CoreInput::AppendResp(2, 2, 1, 2010, 1, ok_app(1, 1)),
+        );
+        c.step(&mut acts, 2012, 0, CoreInput::Applied(1, 2012));
+        assert!(c.is_ready_leader());
+
+        let (mut idx, mut seq, t) = (1u64, 10u64, Instant::now());
+        for i in 0..50_000u64 {
+            (idx, seq) = (idx + 1, seq + 1);
+            let now = 2020 + (i / 100);
+            let cmd = Command::Prepare {
+                object: "wal/b".into(),
+                now,
+            };
+            c.step(
+                &mut acts,
+                now,
+                0,
+                CoreInput::ProposeCommands(vec![(i + 1, cmd)], now),
+            );
+            c.step(&mut acts, now, 0, CoreInput::LocalWalFlushed(2, idx, now));
+            c.step(
+                &mut acts,
+                now,
+                0,
+                CoreInput::AppendResp(2, 2, seq, now, idx, ok_app(seq, idx)),
+            );
+            c.step(&mut acts, now, 0, CoreInput::Applied(idx, now));
+        }
+        report("core_step", 50_000, t.elapsed());
+
+        let t = Instant::now();
+        for i in 0..200_000u64 {
+            c.step(&mut acts, 3000 + i, 0, CoreInput::Applied(idx, 3000 + i));
+        }
+        report("core_on_applied", 200_000, t.elapsed());
+
+        let dir = tmp_dir("hotpath");
+        let node = NativeControl::open(NativeOptions::single(
             dir.clone(),
-            "http://127.0.0.1:18099".into(),
-            "bench-token-123456".into(),
+            "http://127.0.0.1:18301".into(),
+            "hotpath-token-123456".into(),
         ))
         .await?;
+        for s in 0..64usize {
+            let _ = node
+                .request(Request::Write(cfg_cmd(&format!("stream-{s:02}"))))
+                .await?;
+        }
 
-        let pipe = Pipeline {
-            shards: 64,
-            parallelism: 8,
-            autoscale: true,
-            idle_suspend_ms: None,
-            max_backlog_bytes: 20 * 1024 * 1024 * 1024,
-            window_budget: Default::default(),
-            max_state_bytes: crate::default_state_bytes(),
-            raw: Some(Sink::Object {
-                prefix: "raw".into(),
-            }),
-            compute: Some(crate::Compute {
-                sink: Sink::Object {
-                    prefix: "agg".into(),
-                },
-                sql: "SELECT count(*) FROM input".into(),
-                schema: serde_json::Value::Null,
-                window_ms: Some(60_000),
-                event_time: true,
-                global_window: false,
-                stages: Vec::new(),
-                inputs: Default::default(),
-                incremental: None,
-            }),
-        };
-        for i in 0..64 {
-            let stream = format!("stream-{i:02}");
-            ctrl.request(Request::Write(Command::Configure {
-                stream: stream.clone(),
-                pipeline: Box::new(pipe.clone()),
-                now: None,
-                check_pending_routes: true,
-            }))
-            .await?;
-            // Commit 32 distinct event-time windows across 32 shards per stream (2,048 open windows total!)
-            let wal = format!("wal/bench-{i}");
-            ctrl.request(Request::Write(Command::Prepare {
-                object: wal.clone(),
-                now: 0,
-            }))
-            .await?;
-            let parts: Vec<Part> = (0..32u16)
-                .map(|shard| Part {
-                    stream: stream.clone(),
-                    revision: 1,
-                    shard,
-                    batch_id: format!("b-{i}-{shard}"),
-                    idem: None,
-                    digest: [i as u8; 32],
-                    records: 10,
-                    content_type: wal_format::NDJSON.into(),
-                    schema_version: None,
-                    event_time_ms: Some(1_700_000_000_000 + u64::from(shard) * 60_000),
-                    source: None,
-                    partition: None,
-                    relay: None,
-                    frame: wal_format::Frame {
-                        offset: 8,
-                        length: 64,
-                        original_len: 128,
-                        sha256: [1; 32],
-                    },
+        let t = Instant::now();
+        for _ in 0..100_000u64 {
+            node.ready().await?;
+        }
+        report("ready_probe", 100_000, t.elapsed());
+
+        let t = Instant::now();
+        for _ in 0..50_000u64 {
+            let _ = node.request(Request::ClusterStatus).await?;
+        }
+        report("cluster_status", 50_000, t.elapsed());
+
+        let t = Instant::now();
+        for _ in 0..50_000u64 {
+            assert!(node.render_metrics_body().is_some());
+        }
+        report("metrics_body_64s", 50_000, t.elapsed());
+
+        let t = Instant::now();
+        for _ in 0..2_000u64 {
+            let r = metrics(State(node.clone())).await;
+            assert!(
+                r.status() == StatusCode::OK
+                    && !to_bytes(r.into_body(), 1024 * 1024)
+                        .await
+                        .unwrap()
+                        .is_empty()
+            );
+        }
+        report("metrics_scrape_64s", 2_000, t.elapsed());
+
+        let wdir = tmp_dir("wal_bench");
+        let mut store = storage::LocalStore::open(&wdir, 1, Some("bench-wal"), false)?;
+        let batch: Vec<_> = (1..=50_000u64)
+            .map(|i| {
+                Arc::new(protocol::LogEntry {
+                    index: i,
+                    term: if i <= 25_000 { 1 } else { 2 },
+                    payload: protocol::EntryPayload::Noop,
                 })
-                .collect();
-            ctrl.request(Request::Write(Command::Commit {
-                object: wal,
-                parts,
-                now: 0,
-                limits: Default::default(),
-            }))
-            .await?;
-        }
+            })
+            .collect();
+        store.append_entries(&batch)?;
 
-        let iters = 200usize;
-        // Baseline: uncached full catalog scan (demand + all_statuses)
-        let t_uncached = std::time::Instant::now();
-        for _ in 0..iters {
-            let guard = ctrl.handle.applied.read().expect("applied read");
-            let now = now_ms().max(guard.catalog.pg_clock());
-            let _d = guard.catalog.demand(now);
-            let _s = guard.catalog.all_statuses(now);
+        let (mut acc, t) = (0u64, Instant::now());
+        for i in 0..1_000_000u64 {
+            acc = acc.wrapping_add(
+                store
+                    .term_at(1 + (i.wrapping_mul(2654435761) % 50_000))
+                    .unwrap_or(0),
+            );
         }
-        let dt_uncached = t_uncached.elapsed();
+        std::hint::black_box(acc);
+        report("wal_term_at_50k", 1_000_000, t.elapsed());
 
-        // Warm up cache
-        let _ = ctrl.request(Request::Overview).await?;
-        let t_cached = std::time::Instant::now();
-        for _ in 0..iters {
-            let _ = ctrl.request(Request::Overview).await?;
+        let (mut fi, t) = (0u64, Instant::now());
+        for i in 0..2_000u64 {
+            fi = fi.wrapping_add(store.first_index_of_term(2, 49_001 + (i % 999)));
         }
-        let dt_cached = t_cached.elapsed();
+        std::hint::black_box(fi);
+        report("wal_first_index_of_term_25k", 2_000, t.elapsed());
 
-        eprintln!(
-            "BENCH native_overview (64 streams x 64 shards, 2048 open windows, {} iters): uncached={:.2?} ({:.1} us/op), cached={:.2?} ({:.1} us/op), speedup={:.1}x",
-            iters,
-            dt_uncached,
-            dt_uncached.as_secs_f64() * 1e6 / iters as f64,
-            dt_cached,
-            dt_cached.as_secs_f64() * 1e6 / iters as f64,
-            dt_uncached.as_secs_f64() / dt_cached.as_secs_f64(),
-        );
-        drop(ctrl);
+        let (runs, _) = store.snapshot_terms_and_tail();
+        let mem = core::MemLog::new(None, runs, Default::default(), Vec::new());
+        let (mut li, t) = (0u64, Instant::now());
+        for i in 0..1_000_000u64 {
+            li = li.wrapping_add(mem.last_index_of_term(1 + (i & 1)).unwrap_or(0));
+        }
+        std::hint::black_box(li);
+        report("mem_last_index_of_term_50k", 1_000_000, t.elapsed());
+
+        let t = Instant::now();
+        for _ in 0..1_000u64 {
+            std::hint::black_box(store.snapshot_terms_and_tail());
+        }
+        report("store_handoff_50k", 1_000, t.elapsed());
+
+        node.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&wdir);
         Ok(())
     }
 }

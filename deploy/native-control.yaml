@@ -5,11 +5,19 @@ metadata:
 data:
   RUSTFLUX_BIND: 0.0.0.0:8080
   RUSTFLUX_META_BACKEND: native
+  RUSTFLUX_META_CLUSTER_ID: rustflux-prod
   RUSTFLUX_META_PEERS: 1=http://rustflux-control-0.rustflux-control-peers:8080,2=http://rustflux-control-1.rustflux-control-peers:8080,3=http://rustflux-control-2.rustflux-control-peers:8080
   RUSTFLUX_META_SNAPSHOT_LOGS: "16384"
+  RUSTFLUX_META_FOLLOWER_READS: "1"
   RUSTFLUX_CONTROL_URLS: http://rustflux-control-0.rustflux-control-peers:8080,http://rustflux-control-1.rustflux-control-peers:8080,http://rustflux-control-2.rustflux-control-peers:8080
   RUSTFLUX_INGEST_URL: http://rustflux-ingest:8080
   RUSTFLUX_WORKER_SLOTS: "1"
+  # To enable inter-node mTLS, switch peer/control URLs to https://, mount a TLS Secret
+  # containing ca.crt/tls.crt/tls.key at /etc/rustflux/tls, and uncomment:
+  # RUSTFLUX_INTERNAL_TLS_CA: /etc/rustflux/tls/ca.crt
+  # RUSTFLUX_INTERNAL_TLS_CERT: /etc/rustflux/tls/tls.crt
+  # RUSTFLUX_INTERNAL_TLS_KEY: /etc/rustflux/tls/tls.key
+  # RUSTFLUX_INTERNAL_TLS_REQUIRE_CLIENT_CERT: "1"
 ---
 apiVersion: v1
 kind: Service
@@ -50,9 +58,13 @@ spec:
     metadata:
       labels:
         app: rustflux-control
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/_metrics"
+        prometheus.io/port: "8080"
     spec:
       automountServiceAccountToken: false
-      terminationGracePeriodSeconds: 75
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -102,10 +114,11 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 10
             timeoutSeconds: 2
+          # SIGTERM triggers built-in Raft TimeoutNow leadership transfer before draining HTTP.
           lifecycle:
             preStop:
               exec:
-                command: ["sh", "-c", "sleep 5"]
+                command: ["sh", "-c", "sleep 1"]
           resources:
             requests:
               cpu: 500m

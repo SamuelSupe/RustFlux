@@ -68,14 +68,78 @@ export interface Status {
   checkpoint?: ManifestRef | null; shards: number; parallelism: number; compute_parallelism: number;
   rescale_epoch: number; raw_target_slots: number; compute_target_slots: number; state: string;
 }
+export type MemberRole = 'voter' | 'learner';
+export interface NativePeerStatus {
+  node_id: number;
+  url: string;
+  member_role: MemberRole;
+  is_self: boolean;
+  is_leader: boolean;
+  match_index: number;
+  next_index: number;
+  replication_lag: number;
+  last_ack_ms?: number | null;
+  state: string;
+  snapshot_progress_pct?: number | null;
+  healthy: boolean;
+  rpc_errors: number;
+}
+export interface NativeClusterInfo {
+  cluster_id: string;
+  node_id: number;
+  role: string;
+  term: number;
+  leader_id?: number | null;
+  leader_url?: string | null;
+  peer_count: number;
+  voter_count: number;
+  learner_count: number;
+  quorum_size: number;
+  healthy_voters: number;
+  commit_index: number;
+  last_log_index: number;
+  last_applied: number;
+  snapshot_index: number;
+  config_index: number;
+  lease_remaining_ms: number;
+  wal_disk_bytes: number;
+  snapshot_disk_bytes: number;
+  pending_proposals: number;
+  peers: NativePeerStatus[];
+}
+export interface ClusterStatusView {
+  backend: MetadataBackend;
+  clock_ms: number;
+  native?: NativeClusterInfo | null;
+}
+export interface Membership {
+  config_index: number;
+  voters: Record<string, string>;
+  learners?: Record<string, string>;
+}
+export type ConfChange =
+  | { op: 'add_learner'; node_id: number; url: string }
+  | { op: 'promote_voter'; node_id: number }
+  | { op: 'demote_learner'; node_id: number }
+  | { op: 'remove_node'; node_id: number }
+  | { op: 'update_peer_url'; node_id: number; url: string };
+export interface ClusterTransferResult {
+  previous_leader_id: number;
+  new_leader_id: number;
+}
+export interface ClusterSnapshotResult {
+  last_included_index: number;
+  last_included_term: number;
+  size: number;
+}
+export interface ClusterMembershipResult {
+  membership: Membership;
+}
 export interface OverviewResponse {
   version: string; restore_mode: boolean; storage_configured: boolean; backend: MetadataBackend; clock_ms: number;
   demand: { raw: number; compute: number; warm_slots: number; warm_target: number };
   streams: Status[];
-  native?: {
-    node_id: number; role: string; term: number; leader_id?: number | null; leader_url?: string | null;
-    peer_count: number; last_applied: number; snapshot_index: number;
-  } | null;
+  native?: NativeClusterInfo | null;
 }
 export const DEFAULT_WINDOW_BUDGET: WindowBudget = { max_open_windows: 1024, max_input_bytes: 256 * 1024 * 1024 };
 export const DEFAULT_STATE_BYTES = 16 * 1024 * 1024;

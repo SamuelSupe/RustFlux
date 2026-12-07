@@ -1,5 +1,10 @@
 import type {
+  ClusterMembershipResult,
+  ClusterSnapshotResult,
+  ClusterStatusView,
+  ClusterTransferResult,
   ComputeRecovery,
+  ConfChange,
   DeliveryReroute,
   Isolation,
   Lane,
@@ -95,4 +100,9 @@ export class RustFluxClient {
   listQuarantine = (s: string, sig?: AbortSignal) => this.req<Isolation[]>('GET', `/v1/streams/${enc(s)}/quarantine`, undefined, sig);
   deleteQuarantineItem = (s: string, id: number) => this.req<void>('DELETE', `/v1/streams/${enc(s)}/quarantine/${id}`);
   restoreStream = (s: string, epoch: number, sha256: number[]) => this.req<void>('POST', `/v1/streams/${enc(s)}/restore`, { epoch, sha256 });
+  getCluster = (sig?: AbortSignal) => this.req<ClusterStatusView>('GET', '/v1/cluster', undefined, sig);
+  transferLeader = (targetNodeId?: number) =>
+    this.req<ClusterTransferResult>('POST', '/v1/cluster/transfer-leader', targetNodeId !== undefined ? { target_node_id: targetNodeId } : {});
+  triggerSnapshot = () => this.req<ClusterSnapshotResult>('POST', '/v1/cluster/snapshot');
+  changeClusterMember = (change: ConfChange) => this.req<ClusterMembershipResult>('POST', '/v1/cluster/members', change);
 }

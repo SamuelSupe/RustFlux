@@ -637,6 +637,31 @@ impl PgControl {
                 key,
                 digest,
             } => self.admit(&stream, key.as_deref(), digest).await,
+            Request::ClusterStatus => Ok(ResponseBody::ClusterStatus(SharedClusterStatus(
+                Arc::new(ClusterStatusView {
+                    backend: MetadataBackend::Postgres,
+                    clock_ms: now_ms(),
+                    native: None,
+                }),
+            ))),
+            Request::TransferLeader { .. } => {
+                Ok(ResponseBody::TransferLeader(Err(ClusterOpError {
+                    status: 501,
+                    message: "leadership transfer requires the native metadata backend".to_owned(),
+                })))
+            }
+            Request::TriggerSnapshot => Ok(ResponseBody::TriggerSnapshot(Err(ClusterOpError {
+                status: 501,
+                message: "manual snapshot compaction requires the native metadata backend"
+                    .to_owned(),
+            }))),
+            Request::MembershipChange(_) => {
+                Ok(ResponseBody::MembershipChange(Err(ClusterOpError {
+                    status: 501,
+                    message: "dynamic cluster membership requires the native metadata backend"
+                        .to_owned(),
+                })))
+            }
             Request::CheckpointOrphans(objects) => {
                 for attempt in 0..=MAX_PG_RETRIES {
                     let mut conn = self.pool.get().await?;
