@@ -350,7 +350,10 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
             })
             .await?;
         assert!(matches!(reply, Reply::Pipeline(v) if v.is_ok()));
-        parts.push(raw_part(name, 8 + i as u64));
+        let mut part = raw_part(name, 8 + i as u64);
+        part.idem = Some("same-key".into());
+        part.digest = [i as u8; 32];
+        parts.push(part);
     }
     let reply = client
         .write(Cmd::Prepare {
@@ -361,7 +364,7 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
     assert!(matches!(reply, Reply::Unit(Ok(()))));
     let commit = Cmd::Commit {
         object: object.clone(),
-        parts,
+        parts: parts.clone(),
         now: 0,
         limits: Default::default(),
     };
@@ -493,6 +496,138 @@ async fn shared_wal_outlives_the_first_stream_and_group_receipts_outlive_gc() ->
         anyhow::bail!("lost receipt after GC")
     };
     assert_eq!(replayed, receipts);
+    // A retry in a different WAL must find both stream-specific receipts,
+    // without relying on the original object's group receipt.
+    let retry = format!("wal/{}", Uuid::now_v7());
+    assert!(matches!(
+        client
+            .write(Cmd::Prepare {
+                object: retry.clone(),
+                now: 0
+            })
+            .await?,
+        Reply::Unit(Ok(()))
+    ));
+    let Reply::Commit(Ok(repacked)) = client
+        .write(Cmd::Commit {
+            object: retry,
+            parts,
+            now: 0,
+            limits: Default::default(),
+        })
+        .await?
+    else {
+        anyhow::bail!("retry in a new WAL failed")
+    };
+    assert_eq!(repacked, receipts);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires PostgreSQL"]
+async fn source_ack_refreshes_a_suspended_relay_destination() -> Result<()> {
+    use control_plane::{Command as Cmd, Control, Lane, RelayOrigin, Reply, relay_key};
+    let dbs = Databases::new()?;
+    let control = Control::open_postgres(&dbs.url(false)).await?;
+    let local = "http://local".to_owned();
+    let mut client =
+        control_plane::Client::new(Client::new(), vec![local.clone()], INTERNAL.into());
+    client.use_local(local, control.clone());
+    let target = serde_json::json!({
+        "shards":1,"parallelism":1,"idle_suspend_ms":1,
+        "compute":{"schema":{"fields":[]},"sink":{"type":"object","prefix":"out"},
+                   "sql":"SELECT count(*) FROM input","window_ms":86400000}
+    });
+    let source = serde_json::json!({
+        "shards":1,"parallelism":1,"raw":{"type":"stream","stream":"target","input":"input"}
+    });
+    for (name, config) in [("target", target), ("source", source)] {
+        let reply = client
+            .write(Cmd::Configure {
+                stream: name.into(),
+                pipeline: serde_json::from_value(config)?,
+                now: Some(0),
+                check_pending_routes: true,
+            })
+            .await?;
+        assert!(matches!(reply, Reply::Pipeline(p) if p.is_ok()));
+    }
+    let mut source = raw_part("source", 8);
+    source.partition = Some("k".into());
+    let key = relay_key(&source.batch_id);
+    let mut target = raw_part("target", 8);
+    target.partition = source.partition.clone();
+    target.idem = Some(key.clone());
+    target.relay = Some(RelayOrigin {
+        stream: source.stream.clone(),
+        shard: 0,
+        seq_start: 1,
+        batch_id: source.batch_id.clone(),
+    });
+    for part in [source, target] {
+        let object = format!("wal/{}", Uuid::now_v7());
+        let prepare = Cmd::Prepare {
+            object: object.clone(),
+            now: 0,
+        };
+        assert!(matches!(client.write(prepare).await?, Reply::Unit(Ok(()))));
+        let commit = Cmd::Commit {
+            object,
+            parts: vec![part],
+            now: 0,
+            limits: Default::default(),
+        };
+        assert!(matches!(client.write(commit).await?, Reply::Commit(Ok(r)) if r[0].is_ok()));
+    }
+    let finish = async |lane| -> Result<()> {
+        let claim = Cmd::Claim {
+            lane,
+            token: "worker".into(),
+            now: 0,
+            renewable: true,
+            batch: true,
+        };
+        let Reply::Work(work) = client.write(claim).await? else {
+            anyhow::bail!("expected work")
+        };
+        let work = work.context("missing lease")?;
+        let done = Cmd::Complete {
+            work: (&work).into(),
+            now: 0,
+            success: true,
+            checkpoint: None,
+            state_limit: None,
+            failure: None,
+        };
+        assert!(matches!(client.write(done).await?, Reply::Unit(Ok(()))));
+        Ok(())
+    };
+    finish(Lane::Compute).await?;
+    client.write(Cmd::Reconcile { now: 0 }).await?;
+    sleep(Duration::from_millis(3)).await;
+    client.write(Cmd::Reconcile { now: 0 }).await?;
+    control.checkpoint_barrier().await?;
+    let cut = control
+        .pending_manifest("target")
+        .await?
+        .context("missing final cut")?;
+    assert_eq!(cut.recovery.as_ref().unwrap().dedup[&key].until, u64::MAX);
+    let publish = Cmd::PublishManifest {
+        stream: "target".into(),
+        epoch: cut.epoch,
+        sha256: [1; 32],
+    };
+    assert!(matches!(client.write(publish).await?, Reply::Unit(Ok(()))));
+
+    finish(Lane::Raw).await?;
+    control.checkpoint_barrier().await?;
+    let next = control
+        .pending_manifest("target")
+        .await?
+        .context("stale relay receipt")?;
+    assert!(next.epoch > cut.epoch);
+    let until = next.recovery.as_ref().unwrap().dedup[&key].until;
+    assert!((next.captured_at..u64::MAX).contains(&until));
     Ok(())
 }
 
@@ -507,9 +642,10 @@ async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result
         control_plane::Client::new(Client::new(), vec![local.clone()], INTERNAL.into());
     client.use_local(local.clone(), control.clone());
     let mut commits = Vec::new();
+    let bytes = |n: u64| n * (n + 1) / 2;
     for (revision, start, end, sql) in [(1, 1, 40, "SELECT 11"), (2, 41, 65, "SELECT 23")] {
         let pipeline = serde_json::from_value(serde_json::json!({
-            "shards":1,"parallelism":1,"raw":{"type":"object","prefix":"raw"},
+            "shards":2,"parallelism":2,"raw":{"type":"object","prefix":"raw"},
             "compute":{"schema":{"fields":[]},"sink":{"type":"object","prefix":"out"},"sql":sql}
         }))?;
         assert!(matches!(client.write(Cmd::Configure {
@@ -528,7 +664,11 @@ async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result
         let parts = (start..=end)
             .map(|i| {
                 let mut part = raw_part("deep", i);
+                part.shard = ((i - 1) % 2) as u16;
                 part.revision = revision;
+                part.frame.offset = bytes(i - 1);
+                part.frame.length = i;
+                part.frame.original_len = i;
                 part.idem = Some(i.to_string());
                 part.batch_id = i.to_string();
                 part
@@ -546,6 +686,24 @@ async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result
         assert_eq!(receipts.len(), (end - start + 1) as usize);
         assert!(receipts.iter().all(|receipt| receipt.is_ok()));
         commits.push((command, receipts));
+        if revision == 1 {
+            // A pre-summary writer rewrote the stream header while batches were pending.
+            dbs.execute(
+                "UPDATE rustflux_catalog_v1 SET body=substring(body for 10) ||
+                  convert_to(((convert_from(substring(body from 11),'UTF8')::jsonb - 'pg_queues')::text),'UTF8')
+                 WHERE kind=1 AND owner='deep' AND field='0'",
+            )?;
+        }
+        let ResponseBody::Overview(view) = client.request(Request::Overview).await? else {
+            anyhow::bail!("expected overview")
+        };
+        let state = &view.streams[0];
+        assert_eq!(state.pending_batches as u64, end);
+        assert_eq!(
+            (state.compute_lag_bytes, state.raw_lag_bytes),
+            (bytes(end), bytes(end))
+        );
+        assert_eq!((view.demand.compute, view.demand.raw), (2, 2));
     }
 
     // The pre-migration catalog already contains pending rows, leases can be granted after restart.
@@ -562,7 +720,12 @@ async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result
         .pending_manifest("deep")
         .await?
         .context("missing checkpoint")?;
-    let pending = &manifest.shards[&0].pending_inputs;
+    let mut pending: Vec<_> = manifest
+        .shards
+        .values()
+        .flat_map(|s| &s.pending_inputs)
+        .collect();
+    pending.sort_by_key(|p| p.data.receipt.seq_start);
     assert_eq!(pending.len(), 65);
     for (i, item) in pending.iter().enumerate() {
         assert_eq!(item.data.receipt.seq_start, i as u64 + 1);
@@ -572,21 +735,33 @@ async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result
         );
     }
     for lane in [Lane::Compute, Lane::Raw] {
-        let mut next = 1;
+        let mut remaining: std::collections::BTreeSet<u64> = (1..=65).collect();
         loop {
-            let Reply::Work(work) = client
-                .write(Cmd::Claim {
-                    lane,
-                    token: "drain".into(),
-                    now: 0,
-                    renewable: false,
-                    batch: true,
-                })
-                .await?
-            else {
+            let claim = Cmd::Claim {
+                lane,
+                token: "drain".into(),
+                now: 0,
+                renewable: false,
+                batch: true,
+            };
+            let Reply::Work(work) = client.write(claim.clone()).await? else {
                 anyhow::bail!("expected work reply")
             };
             let Some(work) = *work else { break };
+            let Reply::Work(replay) = client.write(claim).await? else {
+                anyhow::bail!("expected replayed lease")
+            };
+            let replay = replay.context("missing replayed lease")?;
+            assert_eq!(work.lease_id, replay.lease_id);
+            assert!(
+                work.following
+                    .iter()
+                    .map(|b| b.receipt.seq_start)
+                    .eq(replay.following.iter().map(|b| b.receipt.seq_start))
+            );
+            if remaining.len() == 65 {
+                assert_eq!(work.following.len(), 15);
+            }
             let data = match &work.task {
                 Task::Compute {
                     data,
@@ -596,7 +771,11 @@ async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result
                 } => {
                     assert_eq!(
                         config.sql,
-                        if next <= 40 { "SELECT 11" } else { "SELECT 23" }
+                        if data.receipt.seq_start <= 40 {
+                            "SELECT 11"
+                        } else {
+                            "SELECT 23"
+                        }
                     );
                     data
                 }
@@ -604,11 +783,21 @@ async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result
                 _ => anyhow::bail!("unexpected task"),
             };
             for batch in std::iter::once(data).chain(&work.following) {
-                assert_eq!(batch.receipt.seq_start, next);
-                next += 1;
-            }
-            if lane == Lane::Compute && data.receipt.seq_start <= 40 {
-                assert!(next <= 41, "a lease crossed a frozen compute plan");
+                let seq = batch.receipt.seq_start;
+                assert_eq!(
+                    remaining
+                        .iter()
+                        .find(|&&i| (i - 1) % 2 == u64::from(work.shard)),
+                    Some(&seq)
+                );
+                assert!(remaining.remove(&seq));
+                if lane == Lane::Compute {
+                    assert_eq!(
+                        seq <= 40,
+                        data.receipt.seq_start <= 40,
+                        "a lease crossed a frozen compute plan"
+                    );
+                }
             }
             let done = if work.following.is_empty() {
                 Cmd::Complete {
@@ -632,8 +821,25 @@ async fn batch_projection_preserves_queue_tails_after_index_backfill() -> Result
                 }
             };
             assert!(matches!(client.write(done).await?, Reply::Unit(Ok(()))));
+            let ResponseBody::Status(state) =
+                client.request(Request::Status("deep".into())).await?
+            else {
+                anyhow::bail!("expected status")
+            };
+            let state = state.context("missing stream status")?;
+            let cursor = remaining.first().map_or(65, |&n| n - 1);
+            let lag = remaining.iter().sum::<u64>();
+            let (raw, compute, pending, raw_bytes, compute_bytes) = match lane {
+                Lane::Raw => (cursor, 65, remaining.len(), lag, 0),
+                Lane::Compute => (0, cursor, 65, bytes(65), lag),
+            };
+            assert_eq!((state.raw_cursor, state.compute_cursor), (raw, compute));
+            assert_eq!(state.pending_batches, pending);
+            assert_eq!(state.raw_lag_bytes, raw_bytes);
+            assert_eq!(state.compute_lag_bytes, compute_bytes);
+            assert_eq!(state.wal_backlog_bytes, state.raw_lag_bytes);
         }
-        assert_eq!(next, 66);
+        assert!(remaining.is_empty());
         let ResponseBody::Status(state) = client.request(Request::Status("deep".into())).await?
         else {
             anyhow::bail!("expected status")

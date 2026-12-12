@@ -1,7 +1,7 @@
 //! Deterministic Simulation Testing (DST) harness & Bug-to-Property Test Suite for `RaftCore`.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -100,16 +100,17 @@ impl SimDisk {
         Ok(())
     }
     fn to_mem_log(&self) -> MemLog {
-        let (mut runs, mut tail, mut ccs) = (TermRuns::default(), VecDeque::new(), Vec::new());
+        let (mut runs, mut tail, mut ccs) = (
+            TermRuns::default(),
+            super::tail::LogTail::default(),
+            Vec::new(),
+        );
         for e in self.wal.values() {
             runs.push(e.index, e.term);
             if let EntryPayload::ConfChange(cc) = &e.payload {
                 ccs.push((e.index, cc.clone()));
             }
-            if tail.len() == 4096 {
-                tail.pop_front();
-            }
-            tail.push_back(Arc::clone(e));
+            tail.push(e);
         }
         MemLog::new(self.snapshot.clone(), runs, tail, ccs)
     }
@@ -1078,7 +1079,7 @@ fn make_unit(
             current_term: term,
             voted_for: None,
         },
-        mem_log: MemLog::new(None, TermRuns::default(), VecDeque::new(), Vec::new()),
+        mem_log: MemLog::default(),
         local_flushed_index: 0,
         initial_commit: 0,
         initial_applied: 0,
@@ -1560,7 +1561,7 @@ fn manual_snapshot_includes_a_commit_awaiting_its_applied_event() {
 fn prop_b9_memlog_local_snapshot_preserves_unflushed_tail() {
     let mut rng = SimRng::new(0xB909);
     for _ in 0..150 {
-        let mut log = MemLog::new(None, TermRuns::default(), VecDeque::new(), Vec::new());
+        let mut log = MemLog::default();
         let (si, extra, mut t) = (rng.range(1, 50), rng.range(1, 30), 1u64);
         let all: Vec<_> = (1..=(si + extra))
             .map(|i| {
@@ -1582,7 +1583,9 @@ fn prop_b9_memlog_local_snapshot_preserves_unflushed_tail() {
             assert_eq!(log.term_at(e.index), Some(e.term));
         }
         assert_eq!(
-            log.read_cached(si + 1, extra as usize).unwrap().len(),
+            log.read_cached(si + 1, extra as usize, usize::MAX)
+                .unwrap()
+                .len(),
             extra as usize
         );
     }

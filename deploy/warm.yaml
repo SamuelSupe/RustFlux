@@ -15,7 +15,7 @@ spec:
       terminationGracePeriodSeconds: 75
       containers:
         - name: rustflux
-          image: rustflux:0.5.0
+          image: rustflux:0.5.1
           args: [warm]
           envFrom:
             - configMapRef:

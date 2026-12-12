@@ -39,18 +39,20 @@ impl Catalog {
         {
             let (_, name, shard, key) = self.window_timers.pop_first().expect("due timer");
             let stream = self.streams.get_mut(&name).expect("timer stream");
-            stream
-                .shards
-                .get_mut(&shard)
-                .expect("timer shard")
+            let shard = stream.shards.get_mut(&shard).expect("timer shard");
+            shard
                 .windows
                 .get_mut(&key)
                 .expect("timer window")
                 .timer_fired = true;
+            shard.ready_windows.insert(key);
             stream.last_window_wake_ts = Some(now);
             stream.checkpoints.dirty = true;
             stream.wake_job(WakeSource::Window, now, log_index);
             wakes.insert(name);
+        }
+        for name in &wakes {
+            self.sync_stream_activity(name);
         }
         self.warm.wake(wakes.len() as u64, now);
     }
@@ -60,10 +62,14 @@ impl Catalog {
         for (name, stream) in &mut self.streams {
             for (&id, shard) in &mut stream.shards {
                 shard.ready_windows.clear();
+                shard.waiting_events.clear();
                 for (key, window) in &shard.windows {
                     if window.pending == 0 {
-                        shard.ready_windows.insert(key.clone());
-                        if !window.timer_fired && !window.compute.event_time {
+                        if window.timer_fired {
+                            shard.ready_windows.insert(key.clone());
+                        } else if window.compute.event_time {
+                            shard.waiting_events.insert((window.end_ms, key.clone()));
+                        } else {
                             self.window_timers.insert((
                                 window.end_ms,
                                 name.clone(),
@@ -177,12 +183,13 @@ impl Catalog {
         false
     }
 
-    pub(crate) fn pg_raw_claim_shard(&self, token: &str, now: u64) -> Option<(&str, u16)> {
-        self.existing_lease(Lane::Raw, token, now)
-            .map(|(stream, shard, ..)| (stream, shard))
-            .or_else(|| {
-                self.candidate(Lane::Raw, now)
-                    .map(|(stream, shard, _)| (stream, shard))
+    pub(crate) fn pg_claim_shard(&self, lane: Lane, token: &str, now: u64) -> Option<(&str, u16)> {
+        if let Some((stream, shard, _, lease)) = self.existing_lease(lane, token, now) {
+            return (!lease.following.is_empty()).then_some((stream, shard));
+        }
+        self.candidate(lane, now)
+            .and_then(|(stream, shard, target)| {
+                matches!(target, Target::Batch(_)).then_some((stream, shard))
             })
     }
 

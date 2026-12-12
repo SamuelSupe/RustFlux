@@ -12,6 +12,7 @@ use super::protocol::{
     ClusterMeta, EntryPayload, FORMAT_VERSION, HardState, LogEntry, Membership, NodeId,
     SnapshotMeta, TermRuns,
 };
+use super::tail::{LogTail, replication_bytes};
 use crate::state::Catalog;
 
 const HS_MAGIC: &[u8; 4] = b"RFH2";
@@ -26,7 +27,6 @@ const SNAP_TRL_LEN: usize = 36;
 const MAX_MEM_JSON: usize = 4 * 1024 * 1024;
 const DEFAULT_SEG_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
-const TAIL_CAP: usize = 4096;
 const SNAP_KEEP: usize = 2;
 pub(super) const COMPACT_RETAIN_TAIL: u64 = 2048;
 
@@ -59,7 +59,7 @@ struct EntryLoc {
     term: u64,
     seg_first: u64,
     offset: u64,
-    len: u32,
+    payload_bytes: u32,
 }
 struct IncomingSnap {
     meta: SnapshotMeta,
@@ -115,7 +115,7 @@ pub(super) struct LocalStore {
     locations: VecDeque<EntryLoc>,
     term_runs: TermRuns,
     pub(super) wal_conf_changes: Vec<(u64, Membership)>,
-    tail_cache: VecDeque<Arc<LogEntry>>,
+    tail_cache: LogTail,
     active_seg: Option<(u64, File, u64)>,
     rollback_failed: bool,
     incoming_snap: Option<IncomingSnap>,
@@ -153,7 +153,7 @@ impl LocalStore {
         cleanup_stale_temps(root, &snap_dir);
         let cluster_meta = verify_or_init_cluster_meta(root, node_id, expected_cid, join)?;
         let (hard_state, commit_hint) = read_hard_state(root)?;
-        let snapshot = find_latest_valid_snapshot(&snap_dir)?;
+        let (snapshot, latest_snapshot_index) = find_latest_valid_snapshot(&snap_dir)?;
 
         let mut store = Self {
             root: root.to_path_buf(),
@@ -170,7 +170,7 @@ impl LocalStore {
             locations: VecDeque::new(),
             term_runs: TermRuns::default(),
             wal_conf_changes: Vec::new(),
-            tail_cache: VecDeque::with_capacity(TAIL_CAP),
+            tail_cache: LogTail::default(),
             active_seg: None,
             rollback_failed: false,
             incoming_snap: None,
@@ -181,7 +181,8 @@ impl LocalStore {
             wal_bytes: 0,
             snap_bytes: 0,
         };
-        store.recover_wal()?;
+        // An older snapshot is usable only if the remaining WAL bridges the entire gap.
+        store.recover_wal(commit_hint.max(latest_snapshot_index))?;
         // CE-26: ensure persisted hard_state term is never behind recovered WAL/snapshot term.
         let min_term = store.last_term();
         if min_term > store.hard_state.current_term {
@@ -212,7 +213,7 @@ impl LocalStore {
     pub(super) fn disk_usage(&self) -> (u64, u64) {
         (self.wal_bytes, self.snap_bytes)
     }
-    pub(super) fn snapshot_terms_and_tail(&self) -> (TermRuns, VecDeque<Arc<LogEntry>>) {
+    pub(super) fn snapshot_terms_and_tail(&self) -> (TermRuns, LogTail) {
         (self.term_runs.clone(), self.tail_cache.clone())
     }
     pub(super) fn last_index(&self) -> u64 {
@@ -373,7 +374,12 @@ impl LocalStore {
             h[4..8].copy_from_slice(&crc.to_le_bytes());
             self.batch_buf.extend_from_slice(&h);
             self.batch_buf.extend_from_slice(body);
-            self.locs_buf.push((e.index, e.term, rel, len));
+            let payload_bytes = if enc == 1 {
+                self.encode_buf.len() as u32
+            } else {
+                len
+            };
+            self.locs_buf.push((e.index, e.term, rel, payload_bytes));
         }
 
         let total = self.batch_buf.len() as u64;
@@ -408,23 +414,18 @@ impl LocalStore {
         if self.locations.is_empty() {
             self.loc_base = entries[0].index;
         }
-        for &(idx, term, rel, len) in &self.locs_buf {
+        for (&(idx, term, rel, payload_bytes), e) in self.locs_buf.iter().zip(entries) {
             self.locations.push_back(EntryLoc {
                 term,
                 seg_first,
                 offset: start_off + rel,
-                len,
+                payload_bytes,
             });
             self.term_runs.push(idx, term);
-        }
-        for e in entries {
             if let EntryPayload::ConfChange(cc) = &e.payload {
                 self.wal_conf_changes.push((e.index, cc.clone()));
             }
-            if self.tail_cache.len() == TAIL_CAP {
-                self.tail_cache.pop_front();
-            }
-            self.tail_cache.push_back(Arc::clone(e));
+            self.tail_cache.push_encoded(Arc::clone(e), payload_bytes);
         }
         if self.batch_buf.capacity() > 16 * 1024 * 1024 {
             self.batch_buf = Vec::with_capacity(64 * 1024);
@@ -464,13 +465,7 @@ impl LocalStore {
             .truncate((from_index - self.loc_base) as usize);
         self.term_runs.truncate_from(from_index);
         self.wal_conf_changes.retain(|(i, _)| *i < from_index);
-        while self
-            .tail_cache
-            .back()
-            .is_some_and(|e| e.index >= from_index)
-        {
-            self.tail_cache.pop_back();
-        }
+        self.tail_cache.truncate_from(from_index);
         self.refresh_disk_usage();
         Ok(())
     }
@@ -484,23 +479,7 @@ impl LocalStore {
         if max_e == 0 || start > self.last_index() {
             return Ok(Vec::new());
         }
-        if let Some(first) = self.tail_cache.front()
-            && start >= first.index
-        {
-            let (mut out, mut bytes) = (Vec::new(), 0usize);
-            for e in self
-                .tail_cache
-                .iter()
-                .skip((start - first.index) as usize)
-                .take(max_e)
-            {
-                let est = self.get_loc(e.index).map_or(256, |l| l.len as usize);
-                if !out.is_empty() && bytes + est > max_b {
-                    break;
-                }
-                bytes += est;
-                out.push(Arc::clone(e));
-            }
+        if let Some(out) = self.tail_cache.read(start, max_e, max_b) {
             return Ok(out);
         }
         if self.locations.is_empty() {
@@ -515,33 +494,34 @@ impl LocalStore {
         let (mut out, mut bytes, mut opened, mut buf) = (
             Vec::new(),
             0usize,
-            None::<(u64, File)>,
+            None::<(u64, BufReader<File>)>,
             Vec::with_capacity(4096),
         );
         for (i, &loc) in self.locations.iter().skip(off).enumerate() {
-            if out.len() >= max_e || (!out.is_empty() && bytes + loc.len as usize > max_b) {
+            let size = replication_bytes(loc.payload_bytes);
+            if out.len() >= max_e || (!out.is_empty() && bytes + size > max_b) {
                 break;
             }
             let idx = self.loc_base + (off + i) as u64;
-            let file = match &mut opened {
-                Some((id, f)) if *id == loc.seg_first => f,
+            // Consecutive entries in the same segment are adjacent frames.
+            // Seek once per segment and keep any bytes read ahead.
+            let reader = match &mut opened {
+                Some((id, reader)) if *id == loc.seg_first => reader,
                 slot => {
+                    let mut file = File::open(segment_path(&self.wal_dir, loc.seg_first))?;
+                    file.seek(SeekFrom::Start(loc.offset))?;
                     &mut slot
-                        .insert((
-                            loc.seg_first,
-                            File::open(segment_path(&self.wal_dir, loc.seg_first))?,
-                        ))
+                        .insert((loc.seg_first, BufReader::with_capacity(64 * 1024, file)))
                         .1
                 }
             };
-            file.seek(SeekFrom::Start(loc.offset))?;
-            let (e, _, _) =
-                read_frame(file, &mut buf)?.with_context(|| format!("missing WAL entry {idx}"))?;
+            let (e, _, _) = read_frame(reader, &mut buf)?
+                .with_context(|| format!("missing WAL entry {idx}"))?;
             ensure!(
                 e.index == idx && e.term == loc.term,
                 "WAL metadata mismatch at {idx}"
             );
-            bytes += loc.len as usize;
+            bytes += size;
             out.push(Arc::new(e));
         }
         Ok(out)
@@ -719,7 +699,7 @@ impl LocalStore {
         self.loc_base = 0;
         self.term_runs.clear();
         self.wal_conf_changes.clear();
-        self.tail_cache.clear();
+        self.tail_cache = LogTail::default();
         for seg in list_segments(&self.wal_dir)? {
             remove_if_exists(&segment_path(&self.wal_dir, seg))?;
         }
@@ -746,13 +726,7 @@ impl LocalStore {
                 }
                 self.term_runs.prune_before(next_first);
                 self.wal_conf_changes.retain(|(i, _)| *i >= next_first);
-                while self
-                    .tail_cache
-                    .front()
-                    .is_some_and(|e| e.index < next_first)
-                {
-                    self.tail_cache.pop_front();
-                }
+                self.tail_cache.prune_before(next_first);
             }
         }
         sync_dir(&self.wal_dir)
@@ -760,11 +734,7 @@ impl LocalStore {
 
     fn open_new_segment(&mut self, first_index: u64) -> Result<()> {
         let mut file = open_rw(&segment_path(&self.wal_dir, first_index), true, true)?;
-        let mut hdr = [0u8; SEG_HDR_LEN as usize];
-        hdr[..4].copy_from_slice(SEG_MAGIC);
-        hdr[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
-        hdr[8..16].copy_from_slice(&first_index.to_le_bytes());
-        file.write_all(&hdr)?;
+        file.write_all(&segment_header(first_index))?;
         file.sync_data()?;
         sync_dir(&self.wal_dir)?;
         self.wal_bytes = self.wal_bytes.saturating_add(SEG_HDR_LEN);
@@ -772,10 +742,12 @@ impl LocalStore {
         Ok(())
     }
 
-    fn recover_wal(&mut self) -> Result<()> {
+    fn recover_wal(&mut self, committed_floor: u64) -> Result<()> {
         let segs = list_segments(&self.wal_dir)?;
         let (last_seg, snap_idx) = (segs.last().copied(), self.snapshot_index());
-        let (mut expected_live, mut removed_any, mut buf) = (None, false, Vec::with_capacity(4096));
+        let mut expected_live = None;
+        let mut obsolete = Vec::new();
+        let mut buf = Vec::with_capacity(4096);
         for seg_first in segs {
             let (is_last, path) = (
                 Some(seg_first) == last_seg,
@@ -784,23 +756,25 @@ impl LocalStore {
             let mut file = open_rw(&path, false, false)?;
             let flen = file.metadata()?.len();
             if flen < SEG_HDR_LEN {
+                let mut bytes = [0; SEG_HDR_LEN as usize];
+                let prefix = &mut bytes[..flen as usize];
+                file.read_exact(prefix)?;
                 ensure!(
-                    is_last,
-                    "corrupted historical WAL segment {}",
+                    is_last && segment_header(seg_first).starts_with(prefix),
+                    "corrupted WAL segment header {}",
                     path.display()
                 );
-                drop(file);
-                let _ = fs::remove_file(&path);
-                removed_any = true;
+                obsolete.push(path);
                 continue;
             }
             read_seg_header(&mut file, seg_first, &path)?;
-            let (mut off, mut seg_exp, mut seg_last, mut trunc) = (SEG_HDR_LEN, None, None, false);
+            let (mut off, mut seg_exp, mut seg_last, mut trunc) =
+                (SEG_HDR_LEN, Some(seg_first), None, false);
             {
                 let mut r = BufReader::with_capacity(64 * 1024, &file);
                 while off < flen {
                     match read_frame(&mut r, &mut buf) {
-                        Ok(Some((e, len, fb))) => {
+                        Ok(Some((e, payload_bytes, fb))) => {
                             validate_continuity(
                                 &path,
                                 snap_idx,
@@ -817,39 +791,36 @@ impl LocalStore {
                                     term: e.term,
                                     seg_first,
                                     offset: off,
-                                    len,
+                                    payload_bytes,
                                 });
                                 self.term_runs.push(e.index, e.term);
                                 if let EntryPayload::ConfChange(cc) = &e.payload {
                                     self.wal_conf_changes.push((e.index, cc.clone()));
                                 }
-                                if self.tail_cache.len() == TAIL_CAP {
-                                    self.tail_cache.pop_front();
-                                }
-                                self.tail_cache.push_back(Arc::new(e));
+                                self.tail_cache.push_encoded(Arc::new(e), payload_bytes);
                             }
                             off += fb;
                         }
-                        Ok(None) => break,
-                        Err(_) if is_last => {
+                        Ok(None) => bail!("unexpected EOF in WAL {} at {off}", path.display()),
+                        Err(err) if is_last && err.is::<IncompleteFrame>() => {
                             trunc = true;
                             break;
                         }
                         Err(err) => {
-                            return Err(err)
-                                .with_context(|| format!("corrupted WAL {}", path.display()));
+                            return Err(err).with_context(|| {
+                                format!("reading WAL {} at {off}", path.display())
+                            });
                         }
                     }
                 }
             }
             if trunc {
+                check_recovery_floor(self.last_index(), committed_floor)?;
                 file.set_len(off)?;
                 file.sync_all()?;
             }
             if seg_last.is_none_or(|l| l <= snap_idx) {
-                drop(file);
-                let _ = fs::remove_file(&path);
-                removed_any = true;
+                obsolete.push(path);
                 continue;
             }
             if is_last {
@@ -857,7 +828,11 @@ impl LocalStore {
                 self.active_seg = Some((seg_first, file, off));
             }
         }
-        if removed_any {
+        check_recovery_floor(self.last_index(), committed_floor)?;
+        if !obsolete.is_empty() {
+            for path in obsolete {
+                remove_if_exists(&path)?;
+            }
             sync_dir(&self.wal_dir)?;
         }
         Ok(())
@@ -867,6 +842,14 @@ impl LocalStore {
         self.wal_bytes = dir_files_bytes(&self.wal_dir, ".seg");
         self.snap_bytes = dir_files_bytes(&self.snap_dir, ".snap");
     }
+}
+
+fn check_recovery_floor(last: u64, committed: u64) -> Result<()> {
+    ensure!(
+        last >= committed,
+        "native metadata ends at index {last}, below committed index {committed}"
+    );
+    Ok(())
 }
 
 fn scan_wal_dir(
@@ -889,7 +872,7 @@ fn scan_wal_dir(
             }
             continue;
         }
-        let (mut r, mut seg_exp) = (BufReader::with_capacity(64 * 1024, f), None);
+        let (mut r, mut seg_exp) = (BufReader::with_capacity(64 * 1024, f), Some(sf));
         loop {
             match read_frame(&mut r, &mut buf) {
                 Ok(Some((e, _, _))) => {
@@ -919,7 +902,7 @@ pub fn inspect_dir(root: &Path) -> Result<StoreInspection> {
     let (hs, commit_hint) = read_hard_state(root)?;
     let snapshot = snap_dir
         .exists()
-        .then(|| find_latest_valid_snapshot(&snap_dir))
+        .then(|| find_latest_valid_snapshot(&snap_dir).map(|(meta, _)| meta))
         .transpose()?
         .flatten();
     let si = snapshot.as_ref().map_or(0, |s| s.last_included_index);
@@ -966,7 +949,7 @@ pub fn verify_dir(root: &Path) -> Result<VerifyReport> {
     );
     ensure!(cp.exists(), "missing cluster.json in {}", root.display());
     let cluster = read_cluster_meta(&cp)?;
-    let _ = read_hard_state(root)?;
+    let (_, commit_hint) = read_hard_state(root)?;
     let (mut snaps_n, mut latest) = (0usize, None::<SnapshotMeta>);
     if snap_dir.exists() {
         for (idx, term, path) in list_snapshots(&snap_dir)? {
@@ -983,6 +966,7 @@ pub fn verify_dir(root: &Path) -> Result<VerifyReport> {
             (li, lt) = (e.index, e.term);
         }
     })?;
+    check_recovery_floor(li, commit_hint)?;
     Ok(VerifyReport {
         cluster_id: cluster.cluster_id,
         node_id: cluster.node_id,
@@ -1143,17 +1127,22 @@ pub(super) fn decode_verified_snapshot_catalog(
     Ok(cat)
 }
 
+fn segment_header(first_index: u64) -> [u8; SEG_HDR_LEN as usize] {
+    let mut h = [0; SEG_HDR_LEN as usize];
+    h[..4].copy_from_slice(SEG_MAGIC);
+    h[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    h[8..16].copy_from_slice(&first_index.to_le_bytes());
+    h
+}
+
 fn read_seg_header(file: &mut File, seg_first: u64, path: &Path) -> Result<()> {
     let mut h = [0u8; SEG_HDR_LEN as usize];
     file.read_exact(&mut h)
         .with_context(|| format!("truncated WAL header {}", path.display()))?;
     ensure!(
-        &h[..4] == SEG_MAGIC && u32_le(&h[4..8]) == FORMAT_VERSION,
-        "invalid WAL v2 header"
-    );
-    ensure!(
-        u64_le(&h[8..16]) == seg_first,
-        "WAL header first_index mismatch"
+        h == segment_header(seg_first),
+        "invalid WAL v2 header in {}",
+        path.display()
     );
     Ok(())
 }
@@ -1168,7 +1157,8 @@ fn validate_continuity(
     if let Some(e) = *seg_exp {
         ensure!(index == e, "WAL gap in {}: {e} != {index}", path.display());
     }
-    *seg_exp = Some(index + 1);
+    let next = index.checked_add(1).context("WAL index overflow")?;
+    *seg_exp = Some(next);
     if index > snap_idx {
         let e = live_exp.unwrap_or(snap_idx + 1);
         ensure!(
@@ -1176,7 +1166,7 @@ fn validate_continuity(
             "WAL live gap in {}: {e} != {index}",
             path.display()
         );
-        *live_exp = Some(index + 1);
+        *live_exp = Some(next);
     }
     Ok(())
 }
@@ -1315,6 +1305,33 @@ fn frame_crc(hdr_tail: &[u8], body: &[u8]) -> u32 {
     crc32c::crc32c_append(crc32c::crc32c(hdr_tail), body)
 }
 
+// Only physical EOF inside a frame permits tail repair. Errors from the filesystem,
+// checksum, decompressor or deserializer must leave the segment intact.
+#[derive(Debug)]
+struct IncompleteFrame;
+
+impl std::fmt::Display for IncompleteFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("truncated WAL frame")
+    }
+}
+
+impl std::error::Error for IncompleteFrame {}
+
+// A damaged length can make a middle frame look like an interrupted final
+// write. Check for a checksummed successor before allowing any truncation.
+fn contains_wal_frame(bytes: &[u8]) -> bool {
+    bytes.windows(FRAME_HDR_LEN).enumerate().any(|(at, h)| {
+        if !h.starts_with(FRAME_MAGIC) {
+            return false;
+        }
+        let len = u32_le(&h[12..16]) as usize;
+        bytes[at + FRAME_HDR_LEN..]
+            .get(..len)
+            .is_some_and(|body| frame_crc(&h[8..32], body) == u32_le(&h[4..8]))
+    })
+}
+
 fn read_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> Result<Option<(LogEntry, u32, u64)>> {
     let mut h = [0u8; FRAME_HDR_LEN];
     let n = read_full_or_eof(r, &mut h)?;
@@ -1322,20 +1339,37 @@ fn read_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> Result<Option<(LogEntry,
         return Ok(None);
     }
     ensure!(
-        n == FRAME_HDR_LEN && &h[..4] == FRAME_MAGIC,
-        "invalid/truncated WAL frame"
+        h[..n.min(4)] == FRAME_MAGIC[..n.min(4)],
+        "invalid WAL frame magic"
     );
+    ensure!(n == FRAME_HDR_LEN, IncompleteFrame);
     let len = u32_le(&h[12..16]);
     ensure!((len as usize) <= MAX_ENTRY_BYTES, "WAL frame too large");
+    ensure!(h[10..12] == [0, 0], "invalid WAL frame flags");
+    ensure!(h[9] != 0 || (len == 0 && h[8] == 0), "invalid Noop");
     buf.resize(len as usize, 0);
-    r.read_exact(buf).context("truncated WAL payload")?;
+    let n = read_full_or_eof(r, buf)?;
+    if n < buf.len() {
+        ensure!(h[8] <= 1 && h[9] <= 2, "invalid WAL frame header");
+        // A complete final payload can also look short if just its length
+        // was damaged. Its checksum still matches the actual byte count.
+        h[12..16].copy_from_slice(&(n as u32).to_le_bytes());
+        ensure!(
+            frame_crc(&h[8..32], &buf[..n]) != u32_le(&h[4..8]),
+            "damaged WAL frame length"
+        );
+        ensure!(
+            !contains_wal_frame(&buf[..n]),
+            "WAL length overlaps a valid frame"
+        );
+        return Err(IncompleteFrame.into());
+    }
     ensure!(
         frame_crc(&h[8..32], buf) == u32_le(&h[4..8]),
         "WAL CRC32C mismatch"
     );
-    let payload = if h[9] == 0 {
-        ensure!(buf.is_empty(), "non-empty Noop");
-        EntryPayload::Noop
+    let (payload, payload_bytes) = if h[9] == 0 {
+        (EntryPayload::Noop, 0)
     } else {
         let dec;
         let sl = match h[8] {
@@ -1346,11 +1380,12 @@ fn read_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> Result<Option<(LogEntry,
             }
             e => bail!("unknown WAL encoding {e}"),
         };
-        match h[9] {
+        let payload = match h[9] {
             1 => EntryPayload::Command(Box::new(serde_json::from_slice(sl)?)),
             2 => EntryPayload::ConfChange(serde_json::from_slice(sl)?),
             k => bail!("unknown WAL kind {k}"),
-        }
+        };
+        (payload, sl.len() as u32)
     };
     Ok(Some((
         LogEntry {
@@ -1358,7 +1393,7 @@ fn read_frame<R: Read>(r: &mut R, buf: &mut Vec<u8>) -> Result<Option<(LogEntry,
             term: u64_le(&h[24..32]),
             payload,
         },
-        len,
+        payload_bytes,
         (FRAME_HDR_LEN + len as usize) as u64,
     )))
 }
@@ -1387,35 +1422,41 @@ fn snapshot_path(d: &Path, idx: u64, term: u64) -> PathBuf {
 }
 
 fn list_segments(wal_dir: &Path) -> Result<Vec<u64>> {
-    let mut ids: Vec<u64> = fs::read_dir(wal_dir)?
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".seg")?.parse().ok())
-        .collect();
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(wal_dir)? {
+        let name = entry?.file_name();
+        if let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".seg")) {
+            ids.push(id.parse().context("invalid WAL segment filename")?);
+        }
+    }
     ids.sort_unstable();
     Ok(ids)
 }
 
 fn list_snapshots(snap_dir: &Path) -> Result<Vec<(u64, u64, PathBuf)>> {
-    let mut list: Vec<_> = fs::read_dir(snap_dir)?
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let (i, t) = name.to_str()?.strip_suffix(".snap")?.split_once('-')?;
-            Some((i.parse().ok()?, t.parse().ok()?, e.path()))
-        })
-        .collect();
+    let mut list = Vec::new();
+    for entry in fs::read_dir(snap_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".snap")) {
+            let (i, t) = stem.split_once('-').context("invalid snapshot filename")?;
+            list.push((i.parse()?, t.parse()?, entry.path()));
+        }
+    }
     list.sort_by_key(|(i, t, _)| (*i, *t));
     Ok(list)
 }
 
-fn find_latest_valid_snapshot(snap_dir: &Path) -> Result<Option<SnapshotMeta>> {
-    for (idx, term, path) in list_snapshots(snap_dir)?.into_iter().rev() {
+fn find_latest_valid_snapshot(snap_dir: &Path) -> Result<(Option<SnapshotMeta>, u64)> {
+    let snapshots = list_snapshots(snap_dir)?;
+    let latest = snapshots.last().map_or(0, |s| s.0);
+    for (idx, term, path) in snapshots.into_iter().rev() {
         match verify_snapshot(&path, idx, term, None, true) {
-            Ok(meta) => return Ok(Some(meta)),
+            Ok(meta) => return Ok((Some(meta), latest)),
             Err(err) => tracing::warn!(path = %path.display(), %err, "ignoring invalid snapshot"),
         }
     }
-    Ok(None)
+    Ok((None, latest))
 }
 
 fn prune_old_snapshots(snap_dir: &Path, keep: usize) -> Result<()> {
@@ -1494,9 +1535,8 @@ fn verify_snapshot(
         ensure!(&m == SNAP_MAGIC, "invalid snapshot trailer magic");
         return Ok(exp.cloned().unwrap_or_default());
     }
-    let (mut bh, mut fh) = (Sha256::new(), Sha256::new());
+    let mut fh = Sha256::new();
     for c in [&fx[..], &mbytes[..]] {
-        bh.update(c);
         fh.update(c);
     }
     let mut rem = size - (SNAP_HDR_LEN + mlen + SNAP_TRL_LEN) as u64;
@@ -1504,14 +1544,13 @@ fn verify_snapshot(
     while rem > 0 {
         let take = (rem as usize).min(buf.len());
         file.read_exact(&mut buf[..take])?;
-        bh.update(&buf[..take]);
         fh.update(&buf[..take]);
         rem -= take as u64;
     }
     let mut trl = [0u8; SNAP_TRL_LEN];
     file.read_exact(&mut trl)?;
     ensure!(
-        &trl[32..36] == SNAP_MAGIC && bh.finalize()[..] == trl[..32],
+        &trl[32..36] == SNAP_MAGIC && fh.clone().finalize()[..] == trl[..32],
         "snapshot body/trailer mismatch"
     );
     fh.update(trl);
@@ -1655,11 +1694,166 @@ mod tests {
         );
         assert_eq!(s.read_entries(1, 10, 1024 * 1024)?[4].term, 3);
         drop(s);
+        let next = segment_path(&dir.join("wal"), 6);
+        fs::write(&next, b"bad")?;
+        assert!(LocalStore::open(&dir, 1, Some("cluster-a"), false).is_err());
+        assert_eq!(fs::read(&next)?, b"bad");
+        fs::write(&next, b"RFW")?;
+        assert_eq!(
+            LocalStore::open(&dir, 1, Some("cluster-a"), false)?.last_index(),
+            5
+        );
         let r = verify_dir(&dir)?;
         assert_eq!((r.wal_entries_verified, r.last_index), (5, 5));
         assert!(LocalStore::open(&dir, 2, Some("cluster-a"), false).is_err());
         assert!(LocalStore::open(&dir, 1, Some("cluster-b"), false).is_err());
         let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn catch_up_limits_uncompressed_entries_in_memory_and_after_restart() -> Result<()> {
+        use super::super::core::{MAX_APPEND_BYTES, MAX_APPEND_ENTRIES, MemLog};
+        use crate::{RESTORE_CHUNK_BYTES, RestoreSource};
+
+        let dir = tdir("catchup_bytes");
+        let mut store = LocalStore::open(&dir, 1, Some("cluster"), false)?;
+        let source = RestoreSource {
+            stream: "events".into(),
+            epoch: 1,
+            sha256: [0; 32],
+            bytes: 80 * RESTORE_CHUNK_BYTES as u64,
+        };
+        let entries: Vec<_> = (0..80)
+            .map(|i| {
+                ent(
+                    i + 1,
+                    1,
+                    EntryPayload::Command(Box::new(Command::AppendRestore {
+                        source: source.clone(),
+                        offset: i * RESTORE_CHUNK_BYTES as u64,
+                        chunk: "a".repeat(RESTORE_CHUNK_BYTES),
+                    })),
+                )
+            })
+            .collect();
+        let mut mirror = MemLog::default();
+        mirror.append(&entries);
+        store.append_entries(&entries)?;
+        let check = |batch: Vec<Arc<LogEntry>>| {
+            assert_eq!(batch[0].index, 1);
+            assert!(serde_json::to_vec(&batch).unwrap().len() <= MAX_APPEND_BYTES);
+            batch.last().unwrap().index
+        };
+        let last = check(
+            mirror
+                .read_cached(1, MAX_APPEND_ENTRIES, MAX_APPEND_BYTES)
+                .unwrap(),
+        );
+        assert_eq!(
+            check(store.read_entries(1, MAX_APPEND_ENTRIES, MAX_APPEND_BYTES)?),
+            last
+        );
+        assert_eq!(
+            store.read_entries(last + 1, MAX_APPEND_ENTRIES, 1)?[0].index,
+            last + 1
+        );
+        // Evict the restore chunks from the tail, then rebuild the disk index.
+        let padding: Vec<_> = (81..=4200).map(|i| ent(i, 1, EntryPayload::Noop)).collect();
+        store.append_entries(&padding)?;
+        drop(store);
+        let reopened = LocalStore::open(&dir, 1, Some("cluster"), false)?;
+        assert_eq!(
+            check(reopened.read_entries(1, MAX_APPEND_ENTRIES, MAX_APPEND_BYTES)?),
+            last
+        );
+        drop(reopened);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_preserves_a_corrupt_frame_and_the_valid_suffix() -> Result<()> {
+        let dir = tdir("corrupt_wal");
+        let segment = segment_path(&dir.join("wal"), 1);
+        {
+            let mut s = LocalStore::open(&dir, 1, Some("cid"), false)?;
+            s.append_entries(&[
+                ent(1, 1, EntryPayload::Noop),
+                ent(2, 1, EntryPayload::Command(Box::new(cfg("events")))),
+                ent(3, 1, EntryPayload::Command(Box::new(cfg("audit")))),
+            ])?;
+        }
+        let original = fs::read(&segment)?;
+        let second = SEG_HDR_LEN as usize + FRAME_HDR_LEN;
+        let third = second + FRAME_HDR_LEN + u32_le(&original[second + 12..second + 16]) as usize;
+        let mut bad_crc = original.clone();
+        bad_crc[second + FRAME_HDR_LEN] ^= 1;
+        let mut bad_length = original.clone();
+        bad_length[second + 12..second + 16].copy_from_slice(&4096_u32.to_le_bytes());
+        let mut bad_last = original;
+        bad_last[third + 12..third + 16].copy_from_slice(&4096_u32.to_le_bytes());
+        for damaged in [bad_crc, bad_length, bad_last] {
+            fs::write(&segment, &damaged)?;
+            assert!(verify_dir(&dir).is_err());
+            assert!(LocalStore::open(&dir, 1, Some("cid"), false).is_err());
+            assert_eq!(fs::read(&segment)?, damaged);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn torn_payload_is_repaired_only_above_the_committed_floor() -> Result<()> {
+        let dir = tdir("torn_payload");
+        let segment = segment_path(&dir.join("wal"), 1);
+        {
+            let mut s = LocalStore::open(&dir, 1, Some("cid"), false)?;
+            s.append_entries(&[
+                ent(1, 1, EntryPayload::Noop),
+                ent(2, 1, EntryPayload::Command(Box::new(cfg("events")))),
+            ])?;
+            s.save_hard_state(hs(2, None), 2)?;
+        }
+        let mut bytes = fs::read(&segment)?;
+        bytes.pop();
+        fs::write(&segment, &bytes)?;
+        assert!(LocalStore::open(&dir, 1, Some("cid"), false).is_err());
+        assert_eq!(fs::read(&segment)?, bytes);
+        write_hard_state(&dir, &hs(2, None), 1)?;
+        let mut s = LocalStore::open(&dir, 1, Some("cid"), false)?;
+        assert_eq!(s.last_index(), 1);
+        s.append_entries(&[ent(2, 2, EntryPayload::Noop)])?;
+        drop(s);
+        assert_eq!(verify_dir(&dir)?.last_index, 2);
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn damaged_snapshot_requires_a_complete_wal_bridge() -> Result<()> {
+        let dir = tdir("snapshot_gap");
+        {
+            let mut s = LocalStore::open(&dir, 1, Some("cid"), false)?;
+            let mut catalog = Catalog::default();
+            for i in 1..=2 {
+                let cmd = cfg(&format!("stream{i}"));
+                s.append_entries(&[ent(i, 1, EntryPayload::Command(Box::new(cmd.clone())))])?;
+                catalog.apply(cmd, i);
+                let meta = write_and_finalize_snapshot(
+                    &s.snap_dir,
+                    encode_catalog_to_ram(i, 1, mem3(), &catalog)?,
+                )?;
+                s.commit_local_snapshot(meta, 0)?;
+            }
+            fs::write(snapshot_path(&s.snap_dir, 2, 1), b"corrupt snapshot")?;
+        }
+        let s = LocalStore::open(&dir, 1, Some("cid"), false)?;
+        assert_eq!((s.snapshot_index(), s.last_index()), (1, 2));
+        drop(s);
+        fs::remove_file(segment_path(&dir.join("wal"), 2))?;
+        assert!(LocalStore::open(&dir, 1, Some("cid"), false).is_err());
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 

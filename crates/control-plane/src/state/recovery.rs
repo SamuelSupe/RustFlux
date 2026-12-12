@@ -17,6 +17,7 @@ impl Catalog {
             .remove(&failure_id)
             .ok_or(Problem::NotFound)?;
         stream.checkpoints.dirty = true;
+        stream.invalidate_final_checkpoint();
         let mut released = HashSet::new();
         pin_inputs(&removed.input, &mut released);
         self.rebuild_isolated_objects();

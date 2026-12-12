@@ -162,7 +162,11 @@ impl Catalog {
         }
         let recovery = manifest.recovery.as_ref().ok_or(Problem::Invalid)?;
         recovery.pipeline.pipeline.validate_shape()?;
+        let compute_revision = recovery
+            .compute_revision
+            .unwrap_or(recovery.pipeline.revision);
         if !matches!(manifest.version, 1 | 2)
+            || !(1..=recovery.pipeline.revision).contains(&compute_revision)
             || manifest.epoch > i64::MAX as u64
             || manifest.raw_cursor != Some(manifest.high_watermark)
             || manifest.compute_cursor != manifest.high_watermark
@@ -183,6 +187,7 @@ impl Catalog {
         let published = Published::new(&manifest, sha256);
         let recovery = manifest.recovery.take().expect("validated recovery point");
         let mut stream = Stream::new(recovery.pipeline);
+        stream.compute_revision = compute_revision;
         stream.high = manifest.high_watermark;
         stream.epoch_floor = manifest.epoch;
         stream.dedup = recovery.dedup;
@@ -322,6 +327,8 @@ impl Stream {
             recovery: final_cut.then(|| {
                 Box::new(RecoveryPoint {
                     pipeline: self.config.clone(),
+                    compute_revision: (self.compute_revision != self.config.revision)
+                        .then_some(self.compute_revision),
                     dedup: self
                         .dedup
                         .iter()

@@ -200,7 +200,7 @@ impl Worker {
             .collect();
         let batch_result: Result<(String, Vec<u64>)> =
             tokio::time::timeout(Duration::from_secs(30), async {
-                let frames = self.fetch_frames(&all).await?;
+                let frames = storage::read_frames(&self.store, &all).await?;
                 let pairs: Vec<(wal_format::Frame, Bytes)> =
                     all.iter().map(|d| d.frame.clone()).zip(frames).collect();
                 let (combined, offsets) = tokio::task::spawn_blocking(move || {
@@ -287,7 +287,7 @@ impl Worker {
                     Some(state) => Some(checkpoint::read(&self.store, state).await?),
                     None => None,
                 };
-                let frames = self.fetch_frames(&all).await?;
+                let frames = storage::read_frames(&self.store, &all).await?;
                 let mut batch_inputs = Vec::with_capacity(all.len());
                 for (data, frame) in all.iter().zip(frames) {
                     batch_inputs.push(
@@ -381,23 +381,6 @@ impl Worker {
             );
         }
         Ok(())
-    }
-
-    async fn fetch_frames(&self, data: &[Data]) -> Result<Vec<Bytes>> {
-        let mut results = Vec::with_capacity(data.len());
-        let mut index = 0;
-        while index < data.len() {
-            let prefetched =
-                storage::adjacent_frames(&self.store, &data[index], &data[index + 1..]).await;
-            if !prefetched.is_empty() {
-                index += prefetched.len();
-                results.extend(prefetched);
-            } else {
-                results.push(storage::read_frame(&self.store, &data[index]).await?);
-                index += 1;
-            }
-        }
-        Ok(results)
     }
 
     async fn renew_until_expired(&self, work: &control_plane::WorkId) {
@@ -581,7 +564,7 @@ impl Worker {
     ) -> Result<compute::Inputs> {
         let mut inputs = compute::Inputs::new(config)?;
         let prefetched: Vec<Option<Bytes>> = if data.len() > 1 && encoded.is_none() {
-            self.fetch_frames(data)
+            storage::read_frames(&self.store, data)
                 .await?
                 .into_iter()
                 .map(Some)
@@ -589,19 +572,17 @@ impl Worker {
         } else {
             data.iter().map(|_| encoded.take()).collect()
         };
-        let decoded = stream::iter(data.iter().cloned().zip(prefetched))
-            .map(|(data, encoded)| {
-                let schema = inputs.schema(data.source.as_deref());
-                async move {
-                    let batches = self.load(&data, schema?, encoded).await?;
-                    Ok::<_, anyhow::Error>((data.source, batches))
-                }
+        let decoded = stream::iter(prefetched.into_iter().enumerate())
+            .map(|(index, encoded)| {
+                let input = &data[index];
+                let schema = inputs.schema(input.source.as_deref());
+                async move { self.load(input, schema?, encoded).await }
             })
             .buffered(8)
             .try_collect::<Vec<_>>()
             .await?;
-        for (source, batches) in decoded {
-            inputs.extend(source.as_deref(), batches)?;
+        for (input, batches) in data.iter().zip(decoded) {
+            inputs.extend(input.source.as_deref(), batches)?;
         }
         Ok(inputs)
     }

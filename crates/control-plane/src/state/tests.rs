@@ -86,6 +86,60 @@ fn pending_suspension_manifest_cannot_suspend_a_newly_woken_job() {
 use wal_format::{Frame, NDJSON};
 
 #[test]
+fn final_manifest_tracks_metadata_changes_without_an_input_wake() -> anyhow::Result<()> {
+    let mut catalog = Catalog::default();
+    let mut pipeline: Pipeline = serde_json::from_value(serde_json::json!({
+        "shards": 2, "parallelism": 1, "idle_suspend_ms": 1,
+        "raw": { "type": "object", "prefix": "before" }
+    }))?;
+    catalog
+        .configure("events".into(), pipeline.clone(), Some(1), 1, true)
+        .unwrap();
+    catalog.reconcile(2, 2);
+    catalog.reconcile(3, 3);
+    catalog.checkpoint_barrier(4, 4, true);
+    pipeline.raw = Some(Sink::Object {
+        prefix: "after".into(),
+    });
+    catalog
+        .configure("events".into(), pipeline.clone(), Some(5), 5, true)
+        .unwrap();
+    catalog.publish_manifest("events", 4, [4; 32]).unwrap();
+    assert_eq!(catalog.status("events", 6).unwrap().state, "draining");
+    catalog.checkpoint_barrier(7, 7, true);
+    catalog.publish_manifest("events", 7, [7; 32]).unwrap();
+    assert_eq!(catalog.status("events", 7).unwrap().state, "suspended");
+
+    catalog.advance_watermark("events", 50, 8, 8).unwrap();
+    catalog.checkpoint_barrier(9, 9, true);
+    assert_eq!(
+        catalog
+            .pending_manifest("events")
+            .unwrap()
+            .recovery
+            .as_ref()
+            .unwrap()
+            .event_watermark_ms,
+        Some(50)
+    );
+    catalog.rescale("events", 2, Some(10), 10).unwrap();
+    catalog.publish_manifest("events", 9, [9; 32]).unwrap();
+    catalog.checkpoint_barrier(11, 11, true);
+    let cut = catalog.pending_manifest("events").unwrap();
+    let mut restored = Catalog::default();
+    restored
+        .restore_stream(crate::Manifest::decode(&cut.encode()?)?, [11; 32])
+        .unwrap();
+    pipeline.parallelism = 2;
+    let state = restored.status("events", 12).unwrap();
+    assert_eq!(restored.streams["events"].config.pipeline, pipeline);
+    assert_eq!(state.event_watermark_ms, Some(50));
+    assert_eq!(state.state, "suspended");
+    assert!(state.job.unwrap().last_wake.is_none());
+    Ok(())
+}
+
+#[test]
 fn cross_stream_group_keeps_wal_until_each_lane_confirms() -> anyhow::Result<()> {
     let mut catalog = Catalog::default();
     let object = "wal/group".to_owned();
@@ -1299,7 +1353,7 @@ fn non_compute_pipeline_updates_do_not_split_active_window() {
         shards: 1,
         parallelism: 1,
         autoscale: false,
-        idle_suspend_ms: None,
+        idle_suspend_ms: Some(1),
         max_backlog_bytes: 1024 * 1024,
         window_budget: Default::default(),
         max_state_bytes: default_state_bytes(),
@@ -1313,7 +1367,7 @@ fn non_compute_pipeline_updates_do_not_split_active_window() {
             sql: "SELECT count(*) FROM input".to_owned(),
             schema: serde_json::Value::Null,
             window_ms: Some(10_000),
-            event_time: false,
+            event_time: true,
             global_window: false,
             stages: Vec::new(),
             inputs: Default::default(),
@@ -1333,7 +1387,7 @@ fn non_compute_pipeline_updates_do_not_split_active_window() {
         records: 1,
         content_type: NDJSON.to_owned(),
         schema_version: None,
-        event_time_ms: None,
+        event_time_ms: Some(50),
         source: None,
         partition: None,
         relay: None,
@@ -1389,7 +1443,55 @@ fn non_compute_pipeline_updates_do_not_split_active_window() {
             .is_ok()
     );
     assert_eq!(catalog.status("win", 250).unwrap().open_windows, 1);
-    assert_eq!(catalog.streams["win"].shards[&0].windows.len(), 1);
+
+    for (index, lane) in [Lane::Raw, Lane::Raw, Lane::Compute, Lane::Compute]
+        .into_iter()
+        .enumerate()
+    {
+        let work = catalog
+            .claim(lane, "stage".into(), 251, index as u64 + 6, false, false)
+            .unwrap();
+        catalog
+            .complete((&work).into(), 252, true, None, None, None)
+            .unwrap();
+    }
+    assert!(!catalog.can_claim(Lane::Compute, "idle", 253));
+    catalog.reconcile(260, 10);
+    catalog.reconcile(261, 11);
+    catalog.checkpoint_barrier(262, 12, true);
+    let encoded = catalog.pending_manifest("win").unwrap().encode().unwrap();
+    let manifest = crate::Manifest::decode(&encoded).unwrap();
+    let mut restored = Catalog::default();
+    restored.restore_stream(manifest, [0; 32]).unwrap();
+    restored.prepare("wal/w3".into(), 300).unwrap();
+    restored
+        .commit(
+            "wal/w3".into(),
+            vec![part(2, "b3")],
+            300,
+            1,
+            CommitLimits::CURRENT,
+        )
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    assert_eq!(restored.status("win", 300).unwrap().open_windows, 1);
+
+    // The watermark can overtake staging after a wake. Finalization must wait for b3.
+    restored.advance_watermark("win", 10_000, 301, 2).unwrap();
+    let input = restored
+        .claim(Lane::Compute, "stage".into(), 302, 3, false, false)
+        .unwrap();
+    assert!(matches!(input.task, Task::Compute { .. }));
+    restored
+        .complete((&input).into(), 303, true, None, None, None)
+        .unwrap();
+    restored.rebuild_indexes();
+    assert!(restored.can_claim(Lane::Compute, "final", 304));
+    let output = restored
+        .claim(Lane::Compute, "final".into(), 304, 4, false, false)
+        .unwrap();
+    assert!(matches!(output.task, Task::Window { window, .. } if window.records == 3));
 }
 
 #[test]

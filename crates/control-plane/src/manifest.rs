@@ -39,6 +39,10 @@ pub struct Manifest {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RecoveryPoint {
     pub pipeline: PipelineView,
+    /// Window keys retain the compute plan's revision across raw-only changes.
+    /// Older manifests use the pipeline revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_revision: Option<u64>,
     pub dedup: BTreeMap<String, CheckpointReceipt>,
     pub isolated: BTreeMap<u64, Isolation>,
     pub event_watermark_ms: Option<u64>,
@@ -125,13 +129,21 @@ impl<'a> PlanTable<'a> {
         // Rows outside a PostgreSQL projection still refer to the original indices.
         for plan in existing {
             let id = plans.len() as u64;
-            definitions.entry(serde_json::to_vec(plan)?).or_insert(id);
             indices.insert(Arc::as_ptr(plan) as usize, id);
             plans.push(plan.as_ref());
         }
         for plan in all {
             let address = Arc::as_ptr(plan) as usize;
             if let std::collections::hash_map::Entry::Vacant(slot) = indices.entry(address) {
+                // Most projected writes reference only already indexed plans.
+                // Compare definitions lazily when a new allocation actually appears.
+                if definitions.is_empty() {
+                    for (id, saved) in existing.iter().enumerate() {
+                        definitions
+                            .entry(serde_json::to_vec(saved)?)
+                            .or_insert(id as u64);
+                    }
+                }
                 // Separate allocations can represent the same plan after recovery.
                 let id = definitions
                     .entry(serde_json::to_vec(plan)?)

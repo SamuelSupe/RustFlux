@@ -83,8 +83,7 @@ impl<'a> Projection<'a> {
 
     pub(super) fn batch_read(&self) -> Option<BatchRead> {
         match self {
-            Self::Claim(Lane::Raw, _) => Some(BatchRead::Heads),
-            Self::Claim(Lane::Compute, _) => Some(BatchRead::ComputeClaim),
+            Self::Claim(lane, _) => Some(BatchRead::Claim(*lane)),
             Self::Completion(work, _) => Some(BatchRead::Completion(work.lane, work.shard)),
             Self::Barrier => Some(BatchRead::Checkpoint),
             Self::Reconcile | Self::Manifest(_) => Some(BatchRead::Heads),
@@ -189,6 +188,7 @@ impl<'a> Projection<'a> {
             },)?;
             (now, transaction::rows(raw_rows))
         };
+        let mut shard_count = 0;
         let mut catalog = if matches!(self, Self::Barrier) {
             let mut headers = Catalog::pg_unpack(&old)?;
             let due = headers.pg_due_checkpoints(now.max(headers.pg_clock()));
@@ -201,21 +201,27 @@ impl<'a> Projection<'a> {
             }
         } else {
             if let Some(read) = batch_read {
-                read.load(tx, stmts, &mut old).await?;
+                shard_count = read.load(tx, stmts, &mut old).await?;
             }
             Catalog::pg_unpack(&old)?
         };
-        if let Self::Claim(Lane::Raw, token) = self
-            && let Some((name, shard)) =
-                catalog.pg_raw_claim_shard(token, now.max(catalog.pg_clock()))
+        if let Self::Claim(lane, token) = self
+            && shard_count > 1
         {
-            let chosen = name.to_owned();
             let observed_clock = catalog.pg_clock();
-            let keep = BTreeSet::from([chosen.clone()]);
-            catalog.pg_retain_streams(&mut old, &keep);
-            batches::load_raw_lease(tx, stmts, &mut old, &chosen, shard).await?;
-            catalog = Catalog::pg_unpack(&old)?;
-            catalog.pg_advance_clock(observed_clock);
+            let at = now.max(observed_clock);
+            if !catalog.pg_claim_timer_streams(*lane, at).is_empty() {
+                // Firing timers can wake multiple streams and change the winner.
+                // The state machine must see them all at the actual grant epoch.
+                BatchRead::DueTimers.load(tx, stmts, &mut old).await?;
+                catalog = Catalog::pg_unpack(&old)?;
+            } else if let Some((name, shard)) = catalog.pg_claim_shard(*lane, token, at) {
+                let chosen = name.to_owned();
+                catalog.pg_retain_streams(&mut old, &BTreeSet::from([chosen.clone()]));
+                batches::load_lease(tx, stmts, &mut old, *lane, &chosen, shard).await?;
+                catalog = Catalog::pg_unpack(&old)?;
+                catalog.pg_advance_clock(observed_clock);
+            }
         }
         if matches!(self, Self::Barrier) {
             let final_cuts = catalog.pg_final_cuts(now.max(catalog.pg_clock()));

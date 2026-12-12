@@ -26,7 +26,8 @@ const SQL_LOCK_SCOPED: &str = "WITH entity_locks AS MATERIALIZED (
 const SQL_LOCK_EXCLUSIVE: &str = "SELECT pg_advisory_xact_lock(76439912021001)";
 
 const SQL_READ_STREAM: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
-     (kind=1 AND owner=$1 AND field NOT LIKE 'd:%') OR (kind=0 AND owner='' AND field='clock')";
+     (kind=1 AND owner=$1 AND field NOT LIKE 'd:%' AND field NOT LIKE 'b:%')
+     OR (kind=0 AND owner='' AND field='clock')";
 
 const SQL_READ_ISOLATION: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1
      WHERE kind=1 AND owner=$1 AND (field='0' OR field=$2)";
@@ -38,7 +39,19 @@ const SQL_READ_MANIFEST: &str =
     "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=$1 AND field='0'";
 
 const SQL_READ_METRICS: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
-     kind=0 OR (kind=1 AND field NOT LIKE 'd:%')";
+     kind=0 OR (kind=1 AND field NOT LIKE 'd:%' AND field NOT LIKE 'b:%')";
+
+const SQL_READ_LEGACY_BATCHES: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE
+     kind=1 AND owner=ANY($1) AND field LIKE 'b:%'";
+
+// The primary key guarantees at most one match. Keep the lookup correlated
+// even before ANALYZE, when a hash join can scan every stream row per commit.
+pub(super) const SQL_STREAM_FIELDS_BY_KEY: &str =
+    "SELECT c.kind,c.owner,c.field,c.body FROM unnest($1::text[],$2::text[]) k(n,f)
+     CROSS JOIN LATERAL (
+         SELECT kind,owner,field,body FROM rustflux_catalog_v1
+         WHERE kind=1 AND owner=k.n AND field=k.f LIMIT 1
+     ) c";
 
 const SQL_WRITE_ALL: &str = "SELECT kind,owner,field,body FROM rustflux_catalog_v1 WHERE kind < 3";
 
@@ -197,6 +210,17 @@ pub(super) async fn query_read_rows(
         ReadScope::Metrics => tx.query(stmt, &[]).await?,
     };
     Ok(rows(data))
+}
+
+pub(super) async fn load_legacy_batches(
+    tx: &Transaction<'_>,
+    stmts: &mut StmtCache,
+    owners: &[&str],
+    data: &mut Rows,
+) -> Result<()> {
+    let stmt = stmts.prepare(tx, SQL_READ_LEGACY_BATCHES).await?;
+    data.extend(rows(tx.query(&stmt, &[&owners]).await?));
+    Ok(())
 }
 
 pub(super) async fn prepare_write_rows(

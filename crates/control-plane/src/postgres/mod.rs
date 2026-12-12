@@ -450,15 +450,11 @@ impl PgControl {
                 Command::Configure { stream, .. } => Some([stream.clone()].into()),
                 _ => None,
             };
-            let stored_plans = if batch_read.is_some() {
-                catalog.pg_stored_plans(&old)?
-            } else {
-                Default::default()
-            };
             if projected && scope.is_some() {
                 // Only new wakes can be merged into the shared pool after applying a scoped command.
                 catalog.pg_take_warm();
             }
+            catalog.pg_prepare_queues(batch_read.is_some())?;
             let reply = catalog.apply(command, epoch);
             if let Some(modified) = &mut modified {
                 if let Reply::Work(work) = &reply
@@ -486,7 +482,7 @@ impl PgControl {
             if scope.is_some() {
                 transaction::merge_wakes(&tx, &mut catalog).await?;
             }
-            let packed = catalog.pg_pack(scope.is_none(), &stored_plans)?;
+            let packed = catalog.pg_pack(scope.is_none(), batch_read.map(|_| &mut old))?;
             transaction::save(&tx, stmts, &old, packed, scope.is_some()).await?;
             committing = true;
             tx.commit().await?;
@@ -513,11 +509,19 @@ impl PgControl {
                     .await?;
                 let time_stmt = stmts.prepare(&tx, SQL_DATABASE_TIME).await?;
                 let rows_stmt = transaction::prepare_read_rows(&tx, stmts, scope).await?;
-                let (now, rows) = tokio::try_join!(
+                let (now, mut rows) = tokio::try_join!(
                     query_database_time(&tx, &time_stmt),
                     transaction::query_read_rows(&tx, &rows_stmt, scope),
                 )?;
-                let catalog = Catalog::pg_unpack(&rows)?;
+                let mut catalog = Catalog::pg_unpack(&rows)?;
+                if matches!(scope, ReadScope::Stream(_) | ReadScope::Metrics) {
+                    let legacy = catalog.pg_legacy_queues();
+                    if !legacy.is_empty() {
+                        transaction::load_legacy_batches(&tx, stmts, &legacy, &mut rows).await?;
+                        catalog = Catalog::pg_unpack(&rows)?;
+                    }
+                    catalog.pg_load_queue_summaries()?;
+                }
                 let value = read(&catalog, now.max(catalog.pg_clock()));
                 tx.commit().await?;
                 Ok(value)

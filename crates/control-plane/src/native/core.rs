@@ -8,6 +8,7 @@ use super::protocol::{
     NodeId, ReadIndexResponse, SnapshotChunkRequest, SnapshotChunkResponse, SnapshotMeta, TermRuns,
     TimeoutNowRequest, TimeoutNowResponse, VoteRequest, VoteResponse,
 };
+use super::tail::LogTail;
 use crate::{Command, NativePeerStatus, stamp};
 
 pub(super) const HEARTBEAT_INTERVAL_MS: u64 = 150;
@@ -22,7 +23,6 @@ pub(super) const MAX_GROUP_BATCH: usize = 4096;
 pub(super) const MAX_APPEND_ENTRIES: usize = 2048;
 pub(super) const MAX_APPEND_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_INFLIGHT_APPENDS: usize = 8;
-pub(super) const MEM_TAIL_CAPACITY: usize = 4096;
 pub(super) const PROMOTE_MAX_LAG: u64 = 64;
 const SNAPSHOT_MAX_RETRIES: u32 = 3;
 
@@ -195,14 +195,14 @@ impl PeerProgress {
 pub(super) struct MemLog {
     snapshot: Option<SnapshotMeta>,
     runs: TermRuns,
-    tail: VecDeque<Arc<LogEntry>>,
+    tail: LogTail,
     conf_changes: BTreeMap<u64, Membership>,
 }
 impl MemLog {
     pub(super) fn new(
         snapshot: Option<SnapshotMeta>,
         runs: TermRuns,
-        tail: VecDeque<Arc<LogEntry>>,
+        tail: LogTail,
         ccs: Vec<(u64, Membership)>,
     ) -> Self {
         Self {
@@ -243,10 +243,7 @@ impl MemLog {
                 self.conf_changes.insert(e.index, cc.clone());
                 saw_cc = true;
             }
-            if self.tail.len() == MEM_TAIL_CAPACITY {
-                self.tail.pop_front();
-            }
-            self.tail.push_back(Arc::clone(e));
+            self.tail.push(e);
         }
         saw_cc
     }
@@ -256,15 +253,13 @@ impl MemLog {
         }
         self.runs.truncate_from(from);
         let had_cc = !self.conf_changes.split_off(&from).is_empty();
-        while self.tail.back().is_some_and(|e| e.index >= from) {
-            self.tail.pop_back();
-        }
+        self.tail.truncate_from(from);
         had_cc
     }
     pub(super) fn install_snapshot(&mut self, meta: SnapshotMeta) {
         self.snapshot = Some(meta);
         self.runs.clear();
-        self.tail.clear();
+        self.tail = LogTail::default();
         self.conf_changes.clear();
     }
     /// Preserves any unflushed entries `> snap_idx` even when `first_wal == None` (Invariant I8 / CE-1).
@@ -280,24 +275,18 @@ impl MemLog {
         self.conf_changes.retain(|&idx, _| idx > si);
         let cut = first_wal.unwrap_or(self.snapshot_index() + 1);
         self.runs.prune_before(cut);
-        while self.tail.front().is_some_and(|e| e.index < cut) {
-            self.tail.pop_front();
-        }
+        self.tail.prune_before(cut);
     }
-    pub(super) fn read_cached(&self, start: u64, max: usize) -> Option<Vec<Arc<LogEntry>>> {
+    pub(super) fn read_cached(
+        &self,
+        start: u64,
+        max: usize,
+        max_bytes: usize,
+    ) -> Option<Vec<Arc<LogEntry>>> {
         if max == 0 || start > self.last_index() {
             return Some(Vec::new());
         }
-        let first = self.tail.front()?;
-        let skip = start.checked_sub(first.index)? as usize;
-        Some(
-            self.tail
-                .iter()
-                .skip(skip)
-                .take(max)
-                .map(Arc::clone)
-                .collect(),
-        )
+        self.tail.read(start, max, max_bytes)
     }
 }
 
@@ -2088,7 +2077,7 @@ impl RaftCore {
         self.next_rpc_seq = self.next_rpc_seq.saturating_add(1);
         let (entries, cold) = self
             .mem_log
-            .read_cached(ni, MAX_APPEND_ENTRIES)
+            .read_cached(ni, MAX_APPEND_ENTRIES, MAX_APPEND_BYTES)
             .map_or((Vec::new(), true), |e| (e, false));
         let sl = entries.last().map_or(prev_i, |e| e.index);
         let p = self.peers.get_mut(&peer).unwrap();
@@ -2174,7 +2163,9 @@ impl RaftCore {
             return;
         }
         let (from, to) = (self.pending_applied_dispatch + 1, self.commit_index);
-        let cached = self.mem_log.read_cached(from, (to - from + 1) as usize);
+        let cached = self
+            .mem_log
+            .read_cached(from, (to - from + 1) as usize, usize::MAX);
         let mut ids = Vec::new();
         while self
             .pending_proposals

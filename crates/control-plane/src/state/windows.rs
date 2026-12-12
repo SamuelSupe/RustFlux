@@ -86,19 +86,29 @@ impl Catalog {
         stream.event_watermark_ms = Some(watermark);
         let mut wakes = false;
         for shard in stream.shards.values_mut() {
-            for key in &shard.ready_windows {
-                let window = shard.windows.get_mut(key).expect("ready window");
-                if window.compute.event_time && !window.timer_fired && window.end_ms <= watermark {
-                    window.timer_fired = true;
-                    wakes = true;
-                }
+            while shard
+                .waiting_events
+                .first()
+                .is_some_and(|(end, _)| *end <= watermark)
+            {
+                let (_, key) = shard.waiting_events.pop_first().expect("due event window");
+                shard
+                    .windows
+                    .get_mut(&key)
+                    .expect("staged window")
+                    .timer_fired = true;
+                shard.ready_windows.insert(key);
+                wakes = true;
             }
         }
         stream.checkpoints.dirty = true;
         if wakes {
             stream.last_window_wake_ts = Some(now);
             stream.wake_job(WakeSource::Window, now, epoch);
+            self.sync_stream_activity(name);
             self.warm.wake(1, now);
+        } else {
+            stream.invalidate_final_checkpoint();
         }
         Ok(())
     }
@@ -227,15 +237,17 @@ impl Stream {
             return true;
         }
         if window.pending == 0 {
-            shard.ready_windows.insert(key.to_owned());
-            if !window.timer_fired {
-                if window.compute.event_time {
-                    window.timer_fired = self
-                        .event_watermark_ms
-                        .is_some_and(|time| time >= window.end_ms);
-                } else {
-                    timers.insert((window.end_ms, stream.to_owned(), shard_id, key.to_owned()));
-                }
+            // The watermark may have advanced while the final input was being staged.
+            window.timer_fired |= window.compute.event_time
+                && self
+                    .event_watermark_ms
+                    .is_some_and(|time| time >= window.end_ms);
+            if window.timer_fired {
+                shard.ready_windows.insert(key.to_owned());
+            } else if window.compute.event_time {
+                shard.waiting_events.insert((window.end_ms, key.to_owned()));
+            } else {
+                timers.insert((window.end_ms, stream.to_owned(), shard_id, key.to_owned()));
             }
         }
         false

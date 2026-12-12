@@ -5,12 +5,13 @@ RUN npm ci
 COPY console/ ./
 RUN npm run build
 
-FROM rust:1.97.1-slim-trixie AS build
+FROM rust:1.100.1-slim-trixie AS build
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
 COPY --from=console-build /src/console/dist /src/console/dist
-RUN cargo +1.97.1 build --release --locked --bin rustflux
+# Use the image toolchain without installing the editor and CI components.
+RUN cargo +${RUST_VERSION} build --release --locked --bin rustflux
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \

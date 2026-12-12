@@ -1,10 +1,10 @@
-use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -12,8 +12,7 @@ use axum::{
 use bytes::Bytes;
 use control_plane::{
     Client, ClusterOpError, Command, ComputeRecovery, ConfChange, DeliveryReroute, Lane, Problem,
-    RESTORE_CHUNK_BYTES, Reply, Request as ControlRequest, ResponseBody, RestoreSource,
-    SharedOverview, Sink,
+    RESTORE_CHUNK_BYTES, Reply, Request as ControlRequest, ResponseBody, RestoreSource, Sink,
 };
 use datafusion::execution::runtime_env::RuntimeEnv;
 use futures::{TryStreamExt, stream};
@@ -27,16 +26,10 @@ use tokio::time::timeout;
 use crate::console::CorsAllowlist;
 use crate::ingest::Ingest;
 
+mod overview;
 mod pipeline;
 
-const OVERVIEW_HTTP_CACHE_TTL: Duration = Duration::from_millis(200);
-
-#[derive(Clone)]
-pub(crate) struct CachedOverviewHttp {
-    body: Bytes,
-    etag: HeaderValue,
-    cached_at: Instant,
-}
+use overview::{OverviewCache, overview, streams};
 
 #[derive(Clone)]
 pub struct Api {
@@ -47,14 +40,12 @@ pub struct Api {
     pub(crate) restore_mode: bool,
     pub(crate) blocked_authorities: Arc<Vec<String>>,
     pub(crate) inbox_reads: Arc<Semaphore>,
-    pub(crate) overview_cache: Arc<RwLock<Option<CachedOverviewHttp>>>,
+    pub(crate) overview_cache: Arc<OverviewCache>,
 }
 
 impl Api {
     fn invalidate_overview(&self) {
-        if let Ok(mut guard) = self.overview_cache.write() {
-            *guard = None;
-        }
+        self.overview_cache.invalidate();
     }
 }
 
@@ -169,7 +160,7 @@ pub fn router(api: Api, write: Auth, admin: Auth, internal: Auth, cors: CorsAllo
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiError {
     pub code: StatusCode,
     pub message: String,
@@ -294,106 +285,6 @@ pub fn optional_header(headers: &HeaderMap, name: &'static str) -> ApiResult<Opt
             Ok(value.to_owned())
         })
         .transpose()
-}
-
-#[derive(Serialize)]
-struct OverviewResponse {
-    version: &'static str,
-    restore_mode: bool,
-    storage_configured: bool,
-    #[serde(flatten)]
-    cluster: SharedOverview,
-}
-
-async fn fetch_overview(api: &Api) -> ApiResult<SharedOverview> {
-    match api
-        .control
-        .request(ControlRequest::Overview)
-        .await
-        .map_err(ApiError::unavailable)?
-    {
-        ResponseBody::Overview(cluster) => Ok(cluster),
-        _ => Err(ApiError::unavailable(anyhow::anyhow!(
-            "unexpected overview response"
-        ))),
-    }
-}
-
-async fn overview(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Response> {
-    let bypass = headers
-        .get(header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("no-cache"));
-    let cached = (!bypass)
-        .then(|| {
-            api.overview_cache
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-                .filter(|c| c.cached_at.elapsed() < OVERVIEW_HTTP_CACHE_TTL)
-        })
-        .flatten();
-    let entry = match cached {
-        Some(entry) => entry,
-        None => {
-            let cluster = fetch_overview(&api).await?;
-            let body = Bytes::from(
-                serde_json::to_vec(&OverviewResponse {
-                    version: env!("CARGO_PKG_VERSION"),
-                    restore_mode: api.restore_mode,
-                    storage_configured: api.store.is_some(),
-                    cluster,
-                })
-                .map_err(|err| ApiError::unavailable(err.into()))?,
-            );
-            let hash = crate::console::fnv1a_64(&body);
-            let etag = HeaderValue::from_str(&format!("\"{hash:016x}\""))
-                .map_err(|err| ApiError::unavailable(err.into()))?;
-            let fresh = CachedOverviewHttp {
-                body,
-                etag,
-                cached_at: Instant::now(),
-            };
-            if let Ok(mut guard) = api.overview_cache.write() {
-                *guard = Some(fresh.clone());
-            }
-            fresh
-        }
-    };
-    if crate::console::etag_matches(&headers, entry.etag.to_str().unwrap_or_default()) {
-        let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        resp.headers_mut().insert(header::ETAG, entry.etag);
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        return Ok(resp);
-    }
-    let mut resp = (
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-        ],
-        entry.body,
-    )
-        .into_response();
-    resp.headers_mut().insert(header::ETAG, entry.etag);
-    Ok(resp)
-}
-
-async fn streams(State(api): State<Api>) -> ApiResult<impl IntoResponse> {
-    let cluster = fetch_overview(&api).await?;
-    let body =
-        serde_json::to_vec(&cluster.streams).map_err(|err| ApiError::unavailable(err.into()))?;
-    Ok((
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        )],
-        Bytes::from(body),
-    ))
 }
 
 async fn get_pipeline(
@@ -1046,6 +937,7 @@ async fn delete_isolation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::HeaderValue;
     use control_plane::{Control, NativeOptions};
 
     const ADMIN_TOKEN: &str = "test-admin-token-123456";
@@ -1089,7 +981,7 @@ mod tests {
             restore_mode,
             blocked_authorities: Arc::new(vec!["control.internal:8080".into()]),
             inbox_reads: Arc::new(Semaphore::new(4)),
-            overview_cache: Arc::new(RwLock::new(None)),
+            overview_cache: Default::default(),
         };
         let app = management_router(api, Auth::new(ADMIN_TOKEN), cors);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1428,6 +1320,19 @@ mod tests {
     #[tokio::test]
     #[ignore = "benchmark"]
     async fn bench_http_overview_64x64_uncached_vs_cached_and_304() -> anyhow::Result<()> {
+        // A refreshed overview includes a new cluster clock. Revalidate the
+        // most recent response, including if the cache expires mid-run.
+        fn revalidate(status: StatusCode, headers: &HeaderMap, request: &mut HeaderMap) -> usize {
+            let tag = &headers[header::ETAG];
+            if tag == request[header::IF_NONE_MATCH] {
+                assert_eq!(status, StatusCode::NOT_MODIFIED);
+                1
+            } else {
+                assert_eq!(status, StatusCode::OK);
+                request.insert(header::IF_NONE_MATCH, tag.clone());
+                0
+            }
+        }
         let (base, srv, _dir, node) = setup_api(false, false, CorsAllowlist::default()).await?;
         let http = reqwest::Client::new();
 
@@ -1472,18 +1377,11 @@ mod tests {
             restore_mode: false,
             blocked_authorities: Arc::new(Vec::new()),
             inbox_reads: Arc::new(Semaphore::new(4)),
-            overview_cache: Arc::new(RwLock::new(None)),
+            overview_cache: Default::default(),
         };
 
         let mut nocache_hdr = HeaderMap::new();
         nocache_hdr.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        let warm_direct = overview(State(direct_api.clone()), HeaderMap::new())
-            .await
-            .unwrap();
-        let direct_etag = warm_direct.headers().get(header::ETAG).unwrap().clone();
-        let mut inm_hdr = HeaderMap::new();
-        inm_hdr.insert(header::IF_NONE_MATCH, direct_etag);
-
         let handler_iters = 500usize;
         let t_h_nocache = std::time::Instant::now();
         for _ in 0..handler_iters {
@@ -1504,30 +1402,27 @@ mod tests {
         }
         let dt_h_cached = t_h_cached.elapsed();
 
+        let warm_direct = overview(State(direct_api.clone()), HeaderMap::new())
+            .await
+            .unwrap();
+        let mut inm_hdr = HeaderMap::new();
+        inm_hdr.insert(
+            header::IF_NONE_MATCH,
+            warm_direct.headers()[header::ETAG].clone(),
+        );
+        let mut handler_hits = 0;
         let t_h_304 = std::time::Instant::now();
         for _ in 0..fast_iters {
             let r = overview(State(direct_api.clone()), inm_hdr.clone())
                 .await
                 .unwrap();
-            assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+            handler_hits += revalidate(r.status(), r.headers(), &mut inm_hdr);
         }
         let dt_h_304 = t_h_304.elapsed();
+        assert!(handler_hits > 0);
 
         // Loopback TCP HTTP benchmark
         let iters = 200usize;
-        let warm = http
-            .get(format!("{base}/v1/overview"))
-            .bearer_auth(ADMIN_TOKEN)
-            .send()
-            .await?;
-        let etag = warm
-            .headers()
-            .get(header::ETAG)
-            .unwrap()
-            .to_str()?
-            .to_owned();
-        let body_len = warm.bytes().await?.len();
-
         let t_http_nocache = std::time::Instant::now();
         for _ in 0..iters {
             let res = http
@@ -1541,23 +1436,35 @@ mod tests {
         }
         let dt_http_nocache = t_http_nocache.elapsed();
 
+        let warm = http
+            .get(format!("{base}/v1/overview"))
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await?;
+        inm_hdr.insert(header::IF_NONE_MATCH, warm.headers()[header::ETAG].clone());
+        let body_len = warm.bytes().await?.len();
+        let mut http_hits = 0;
         let t_http_304 = std::time::Instant::now();
         for _ in 0..iters {
             let res = http
                 .get(format!("{base}/v1/overview"))
                 .bearer_auth(ADMIN_TOKEN)
-                .header(header::IF_NONE_MATCH, &etag)
+                .headers(inm_hdr.clone())
                 .send()
                 .await?;
-            assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+            http_hits += revalidate(res.status(), res.headers(), &mut inm_hdr);
+            if res.status() == StatusCode::OK {
+                let _ = res.bytes().await?;
+            }
         }
         let dt_http_304 = t_http_304.elapsed();
+        assert!(http_hits > 0);
 
         let h_nc_us = dt_h_nocache.as_secs_f64() * 1e6 / handler_iters as f64;
         let h_c_us = dt_h_cached.as_secs_f64() * 1e6 / fast_iters as f64;
         let h_304_us = dt_h_304.as_secs_f64() * 1e6 / fast_iters as f64;
         eprintln!(
-            "BENCH overview_64x64 (payload={body_len} B): handler_nocache={h_nc_us:.1} us/op, handler_cached_200={h_c_us:.2} us/op ({:.1}x), handler_304={h_304_us:.2} us/op ({:.1}x) | tcp_nocache={:.2} ms/op, tcp_304={:.2} ms/op ({:.1}x)",
+            "BENCH overview_64x64 (payload={body_len} B): handler_nocache={h_nc_us:.1} us/op, handler_cached_200={h_c_us:.2} us/op ({:.1}x), handler_conditional={h_304_us:.2} us/op ({:.1}x, 304s={handler_hits}/{fast_iters}) | tcp_nocache={:.2} ms/op, tcp_conditional={:.2} ms/op ({:.1}x, 304s={http_hits}/{iters})",
             h_nc_us / h_c_us,
             h_nc_us / h_304_us,
             dt_http_nocache.as_secs_f64() * 1e3 / iters as f64,
@@ -1592,7 +1499,7 @@ mod tests {
             restore_mode: false,
             blocked_authorities: Arc::new(Vec::new()),
             inbox_reads: Arc::new(Semaphore::new(4)),
-            overview_cache: Arc::new(RwLock::new(None)),
+            overview_cache: Default::default(),
         };
         let prev_token = "previous-admin-token-987654";
         let app = management_router(

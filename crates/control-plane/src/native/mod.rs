@@ -4,6 +4,7 @@ mod runtime;
 #[cfg(test)]
 mod sim;
 mod storage;
+mod tail;
 mod tls;
 mod transfer;
 

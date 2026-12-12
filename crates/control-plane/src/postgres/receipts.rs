@@ -1,15 +1,14 @@
-use super::{pool::StmtCache, transaction::rows};
+use super::{
+    pool::StmtCache,
+    transaction::{SQL_STREAM_FIELDS_BY_KEY, rows},
+};
 use crate::{
     CheckpointReceipt, DEDUP_MS, Part, relay_key,
-    state::pg_rows::{MAX_STREAM_DEDUP_ENTRIES as CAP, Rows},
+    state::pg_rows::{MAX_STREAM_DEDUP_ENTRIES as CAP, Rows, invalidate_final_header},
 };
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use tokio_postgres::{Statement, Transaction};
-
-const SQL_COMMIT_DEDUP_KEYS: &str =
-    "SELECT kind,owner,field,body FROM unnest($1::text[],$2::text[]) k(n,f)
-    JOIN rustflux_catalog_v1 ON kind=1 AND owner=k.n AND field=k.f";
 
 const SQL_COMMIT_FRONTIER: &str = "SELECT c.owner, c.entries, r.field, r.body
      FROM unnest($1::text[], $2::bigint[]) k(owner, incoming)
@@ -43,7 +42,9 @@ pub(super) async fn release_relay(
     let field = field(key)?;
     let Some(row) = tx
         .query_opt(
-            "SELECT body FROM rustflux_catalog_v1 WHERE kind=1 AND owner=$1 AND field=$2",
+            "SELECT r.body, h.body FROM rustflux_catalog_v1 r
+             JOIN rustflux_catalog_v1 h ON h.kind=1 AND h.owner=r.owner AND h.field='0'
+             WHERE r.kind=1 AND r.owner=$1 AND r.field=$2",
             &[&destination, &field],
         )
         .await?
@@ -52,6 +53,18 @@ pub(super) async fn release_relay(
     };
     let mut receipt: CheckpointReceipt = serde_json::from_slice(row.get(0))?;
     receipt.until = now + DEDUP_MS;
+    // A destination can already be suspended by the time the source confirms
+    // delivery. Its old final cut still contains a non-expiring receipt.
+    if let Some(header) = invalidate_final_header(row.get(1))? {
+        tx.execute(
+            "WITH header AS (
+                UPDATE rustflux_catalog_v1 SET body=$2 WHERE kind=1 AND owner=$1 AND field='0'
+             )
+             INSERT INTO rustflux_catalog_v1(kind,owner,field,body) VALUES (1,$1,'h:checkpoint',convert_to('0','UTF8'))
+             ON CONFLICT (kind,owner,field) DO UPDATE SET body=EXCLUDED.body",
+            &[&destination, &header],
+        ).await?;
+    }
     tx.execute(
         "UPDATE rustflux_catalog_v1 SET body=$1 WHERE kind=1 AND owner=$2 AND field=$3",
         &[&serde_json::to_vec(&receipt)?, &destination, &field],
@@ -91,7 +104,7 @@ pub(super) async fn prepare_for_commit<'a>(
     }
     let (key_owners, key_fields): (Vec<_>, Vec<_>) = keys.into_iter().unzip();
     let (add_owners, add_incoming): (Vec<_>, Vec<_>) = additions.into_iter().unzip();
-    let dedup_stmt = stmts.prepare(tx, SQL_COMMIT_DEDUP_KEYS).await?;
+    let dedup_stmt = stmts.prepare(tx, SQL_STREAM_FIELDS_BY_KEY).await?;
     let frontier_stmt = stmts.prepare(tx, SQL_COMMIT_FRONTIER).await?;
     Ok(Some(CommitReceiptsQuery {
         dedup_stmt,

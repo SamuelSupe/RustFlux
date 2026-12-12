@@ -6,7 +6,13 @@ use std::{
 
 fn main() {
     let dist = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("console/dist");
-    println!("cargo:rerun-if-changed=console/dist");
+    // Cargo treats a missing watched path as dirty on every build. Watch the
+    // parent until the first console build, then only track its output.
+    if dist.is_dir() {
+        println!("cargo:rerun-if-changed=console/dist");
+    } else {
+        println!("cargo:rerun-if-changed=console");
+    }
 
     let mut entries = Vec::new();
     if dist.join("index.html").is_file() {

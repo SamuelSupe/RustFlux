@@ -7,6 +7,12 @@
 
 RustFlux accepts batches over HTTP and writes each batch to an S3-compatible write-ahead log. The control plane commits sequences and receipts using PostgreSQL or the built-in native metadata backend. Independent workers deliver the original data and run SQL through Apache DataFusion.
 
+## RustFlux v0.5.1
+
+[v0.5.1](https://github.com/SamuelSupe/RustFlux/releases/tag/v0.5.1) protects native WAL recovery from silent truncation, fixes Raft catch-up for highly compressible entries, and preserves open windows across suspension and restore. PostgreSQL status queries use per-shard queue summaries, and workers read independent window inputs concurrently.
+
+Deployments on v0.5.0 can keep their PostgreSQL database or native v2 metadata directories. **Before exporting an existing suspended stream**, check whether its raw route changed while a window was open. The [upgrade guide](docs/operations.md#upgrading-from-v050-to-v051) explains when to refresh the final manifest.
+
 ## How it works
 
 ```mermaid
@@ -37,7 +43,7 @@ A `202 Accepted` requires the WAL write and a durable metadata commit. Retry unc
 
 ## Quickstart
 
-Run from the repository root. You need Rust **1.97.1**, a dedicated UTF-8 PostgreSQL database, and an existing S3-compatible bucket that supports conditional PUT and Range GET. The sample uses local PostgreSQL and RustFS. Replace the connection and storage credentials with your development values.
+Run from the repository root. The pinned toolchain is Rust **1.100.1**. You also need a dedicated UTF-8 PostgreSQL database and an existing S3-compatible bucket that supports conditional PUT and Range GET. The sample uses local PostgreSQL and RustFS. Replace the connection and storage credentials with your development values.
 
 ```sh
 export RUSTFLUX_POSTGRES_URL='postgresql://rustflux@127.0.0.1/rustflux?sslmode=disable'
@@ -79,11 +85,11 @@ On a fresh stream, the receipt covers sequences **1–2**. After the raw and com
 
 To run with the built-in native Raft coordination backend on the same S3 setup, select `RUSTFLUX_META_BACKEND=native`, set `RUSTFLUX_META_DIR` to a dedicated writable directory, and use a fresh S3 root. Existing `all` deployments with `RUSTFLUX_POSTGRES_URL` still use PostgreSQL by default. See the [native coordination deployment and operations guide](docs/operations.md#native-coordination) for dynamic membership, graceful leader transfer, inter-node mTLS, and migration.
 
-Upgrading a native v0.3 or v0.4 deployment to v0.5.0 requires restoring final suspension manifests into fresh metadata directories. Follow the [native v1 upgrade procedure](docs/operations.md#upgrading-native-v1-metadata-to-v2) before switching versions.
+Native v0.3 and v0.4 deployments require a [manifest cutover to fresh v2 metadata directories](docs/operations.md#upgrading-native-v1-metadata-to-v2).
 
 ## Management console
 
-With Node.js 24, build the web assets before compiling RustFlux. The Dockerfile builds and embeds the assets automatically.
+To embed the console, build the web assets with Node.js 24 before compiling RustFlux. The Dockerfile builds and embeds the assets automatically. Backend-only builds can omit `console/dist`. Cargo detects when the directory is subsequently created.
 
 ```sh
 (cd console && npm ci && npm run build)

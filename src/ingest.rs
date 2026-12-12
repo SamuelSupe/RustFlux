@@ -52,17 +52,15 @@ pub struct Ingest {
 
 #[derive(Default)]
 struct IngestCache {
-    pipelines: HashMap<String, CachedPipeline>,
+    pipelines: HashMap<String, (Instant, Arc<CachedPipeline>)>,
 }
 
-#[derive(Clone)]
 struct CachedPipeline {
     config: PipelineView,
     compute_schema: Option<SchemaRef>,
     named_schemas: HashMap<String, SchemaRef>,
     routed_schema_raw: Option<serde_json::Value>,
     routed_schema: Option<SchemaRef>,
-    fetched_at: Instant,
 }
 
 impl CachedPipeline {
@@ -82,7 +80,6 @@ impl CachedPipeline {
             named_schemas,
             routed_schema_raw: routed.cloned(),
             routed_schema,
-            fetched_at: Instant::now(),
         })
     }
 
@@ -140,7 +137,19 @@ struct Queued {
     payload_sha256: [u8; 32],
     part: Part,
     reply: oneshot::Sender<Result<Receipt, Problem>>,
+}
+
+// The validator, encoder and stale-pipeline retry may outlive one another.
+// Keep one reservation until the last Bytes handle drops, including on cancellation.
+struct IngestBody {
+    data: Bytes,
     _capacity: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for IngestBody {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 impl Ingest {
@@ -183,13 +192,13 @@ impl Ingest {
         cache.pipelines.remove(stream);
     }
 
-    fn cached_pipeline(&self, stream: &str) -> Option<CachedPipeline> {
+    fn cached_pipeline(&self, stream: &str) -> Option<Arc<CachedPipeline>> {
         let cache = self.cache.read().expect("ingest cache read lock");
         cache
             .pipelines
             .get(stream)
-            .filter(|entry| entry.fetched_at.elapsed() < PIPELINE_CACHE_TTL)
-            .cloned()
+            .filter(|(at, _)| at.elapsed() < PIPELINE_CACHE_TTL)
+            .map(|(_, entry)| Arc::clone(entry))
     }
 
     fn update_pipeline(
@@ -197,40 +206,44 @@ impl Ingest {
         stream: &str,
         config: PipelineView,
         routed: Option<&serde_json::Value>,
-    ) -> Result<CachedPipeline> {
+    ) -> Result<Arc<CachedPipeline>> {
         {
             let cache = self.cache.read().expect("ingest cache read lock");
-            if let Some(existing) = cache.pipelines.get(stream)
+            if let Some((at, existing)) = cache.pipelines.get(stream)
                 && existing.config.revision == config.revision
                 && existing.config.pipeline == config.pipeline
                 && existing.routed_schema_raw.as_ref() == routed
-                && existing.fetched_at.elapsed() < PIPELINE_CACHE_TTL / 2
+                && at.elapsed() < PIPELINE_CACHE_TTL / 2
             {
                 return Ok(existing.clone());
             }
         }
         {
             let mut cache = self.cache.write().expect("ingest cache write lock");
-            if let Some(existing) = cache.pipelines.get_mut(stream)
+            if let Some((at, existing)) = cache.pipelines.get_mut(stream)
                 && existing.config.revision == config.revision
                 && existing.config.pipeline == config.pipeline
                 && existing.routed_schema_raw.as_ref() == routed
             {
-                existing.fetched_at = Instant::now();
+                *at = Instant::now();
                 return Ok(existing.clone());
             }
         }
-        let parsed = CachedPipeline::build(config, routed)?;
+        let parsed = Arc::new(CachedPipeline::build(config, routed)?);
         let mut cache = self.cache.write().expect("ingest cache write lock");
-        if cache.pipelines.len() >= MAX_CACHED_PIPELINES {
+        let now = Instant::now();
+        if cache.pipelines.len() >= MAX_CACHED_PIPELINES && !cache.pipelines.contains_key(stream) {
+            // Make room in batches without forcing all recently refreshed
+            // streams to read their configuration from the control plane again.
+            let mut fetched: Vec<_> = cache.pipelines.values().map(|(at, _)| *at).collect();
+            let cutoff = *fetched.select_nth_unstable(MAX_CACHED_PIPELINES / 8 - 1).1;
             cache
                 .pipelines
-                .retain(|_, entry| entry.fetched_at.elapsed() < PIPELINE_CACHE_TTL);
-            if cache.pipelines.len() >= MAX_CACHED_PIPELINES {
-                cache.pipelines.clear();
-            }
+                .retain(|_, (at, _)| *at > cutoff && now.duration_since(*at) < PIPELINE_CACHE_TTL);
         }
-        cache.pipelines.insert(stream.to_owned(), parsed.clone());
+        cache
+            .pipelines
+            .insert(stream.to_owned(), (now, Arc::clone(&parsed)));
         Ok(parsed)
     }
 }
@@ -321,9 +334,28 @@ pub async fn handle(
     })?;
     let queue = ingest.queue_kib.clone();
     let media = kind.clone();
-    let partition_key = partition.clone();
-    let schema_label = schema_version.clone();
-    let input_source = source.clone();
+    let receipt_hash = idem.as_ref().map(|_| {
+        let mut hash = Sha256::new();
+        if let Some(time) = event_time_ms {
+            hash.update(b"rustflux-event-time-v1\0");
+            hash.update(time.to_le_bytes());
+        }
+        if let Some(source) = &source {
+            hash.update(b"rustflux-input-source-v1\0");
+            hash.update((source.len() as u64).to_le_bytes());
+            hash.update(source);
+        }
+        for value in [
+            Some(media.as_str()),
+            partition.as_deref(),
+            schema_version.as_deref(),
+        ] {
+            let value = value.unwrap_or_default();
+            hash.update((value.len() as u64).to_le_bytes());
+            hash.update(value);
+        }
+        hash
+    });
     let prefetched_entry = idem
         .is_none()
         .then(|| ingest.cached_pipeline(&stream))
@@ -363,46 +395,27 @@ pub async fn handle(
         let capacity = queue
             .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
             .map_err(|_| ApiError::busy())?;
-        let mut payload_hash = Sha256::new();
-        let mut hash = Sha256::new();
-        if let Some(time) = event_time_ms {
-            hash.update(b"rustflux-event-time-v1\0");
-            hash.update(time.to_le_bytes());
-        }
-        if let Some(source) = input_source {
-            hash.update(b"rustflux-input-source-v1\0");
-            hash.update((source.len() as u64).to_le_bytes());
-            hash.update(source);
-        }
-        for value in [
-            Some(media.as_str()),
-            partition_key.as_deref(),
-            schema_label.as_deref(),
-        ] {
-            let value = value.unwrap_or_default();
-            hash.update((value.len() as u64).to_le_bytes());
-            hash.update(value);
-        }
-        // Feed both SHA-256 hashers in cache-sized chunks so large payloads stay L1/L2 resident.
-        for chunk in body.chunks(16 * 1024) {
-            payload_hash.update(chunk);
-            hash.update(chunk);
-        }
-        let payload_sha256: [u8; 32] = payload_hash.finalize().into();
-        let digest: [u8; 32] = hash.finalize().into();
+        let body = Bytes::from_owner(IngestBody {
+            data: body,
+            _capacity: capacity,
+        });
+        let (payload_sha256, digest): ([u8; 32], [u8; 32]) = if let Some(mut hash) = receipt_hash {
+            let mut payload_hash = Sha256::new();
+            for chunk in body.chunks(16 * 1024) {
+                payload_hash.update(chunk);
+                hash.update(chunk);
+            }
+            (payload_hash.finalize().into(), hash.finalize().into())
+        } else {
+            // Every frame needs an integrity checksum. Only keyed writes retain a receipt digest.
+            (Sha256::digest(&body).into(), [0; 32])
+        };
         let fused_count = fused_schema.map(|schema| {
             payload::count(&body, &media, schema).map_err(|err| ApiError::invalid(err.to_string()))
         });
-        Ok::<_, ApiError>((
-            body,
-            payload_sha256,
-            digest,
-            capacity,
-            request_slot,
-            fused_count,
-        ))
+        Ok::<_, ApiError>((body, payload_sha256, digest, request_slot, fused_count))
     };
-    let (body, payload_sha256, digest, capacity, request_slot, fused_count) = if inline_fast {
+    let (body, payload_sha256, digest, request_slot, fused_count) = if inline_fast {
         prepare_body()?
     } else {
         tokio::task::spawn_blocking(prepare_body)
@@ -410,19 +423,13 @@ pub async fn handle(
             .map_err(|err| ApiError::unavailable(err.into()))??
     };
 
-    let mut capacity = Some(capacity);
     let mut request_slot = Some(request_slot);
     let mut cached_only = idem.is_none();
-    let mut rejected_revision: Option<(u64, Option<serde_json::Value>, ApiError)> = None;
+    let mut rejected_revision = None;
     let mut prevalidated = match (prefetched_entry, prefetched_schema, fused_count) {
         (Some(entry), Some(Ok(_)), Some(Ok(records))) => Some((entry, records)),
-        (Some(entry), Some(Ok(_)), Some(Err(error))) => {
-            rejected_revision = Some((entry.config.revision, entry.routed_schema_raw, error));
-            cached_only = false;
-            None
-        }
-        (Some(entry), Some(Err(error)), None) => {
-            rejected_revision = Some((entry.config.revision, entry.routed_schema_raw, error));
+        (Some(entry), Some(Ok(_)), Some(Err(error))) | (Some(entry), Some(Err(error)), None) => {
+            rejected_revision = Some((entry, error));
             cached_only = false;
             None
         }
@@ -465,9 +472,9 @@ pub async fn handle(
                     };
                     (entry, false)
                 };
-            if let Some((revision, routed_raw, error)) = rejected_revision.take()
-                && revision == entry.config.revision
-                && routed_raw == entry.routed_schema_raw
+            if let Some((rejected, error)) = rejected_revision.take()
+                && rejected.config.revision == entry.config.revision
+                && rejected.routed_schema_raw == entry.routed_schema_raw
             {
                 return Err(error);
             }
@@ -485,14 +492,6 @@ pub async fn handle(
                 routes,
             ) {
                 Ok(schema) => {
-                    let held_capacity = match capacity.take() {
-                        Some(permit) => permit,
-                        None => ingest
-                            .queue_kib
-                            .clone()
-                            .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
-                            .map_err(|_| ApiError::busy())?,
-                    };
                     let held_slot = match request_slot.take() {
                         Some(permit) => permit,
                         None => ingest
@@ -504,17 +503,11 @@ pub async fn handle(
                     let body = body.clone();
                     let kind = kind.clone();
                     // Retain both permits while decoding, even if the HTTP request is canceled.
-                    let (records, held_capacity, held_slot) =
-                        tokio::task::spawn_blocking(move || {
-                            (
-                                payload::count(&body, &kind, schema),
-                                held_capacity,
-                                held_slot,
-                            )
-                        })
-                        .await
-                        .map_err(|err| ApiError::unavailable(err.into()))?;
-                    capacity = Some(held_capacity);
+                    let (records, held_slot) = tokio::task::spawn_blocking(move || {
+                        (payload::count(&body, &kind, schema), held_slot)
+                    })
+                    .await
+                    .map_err(|err| ApiError::unavailable(err.into()))?;
                     request_slot = Some(held_slot);
                     match records {
                         Ok(records) => Ok(records),
@@ -526,8 +519,7 @@ pub async fn handle(
             let records = match validated {
                 Ok(records) => records,
                 Err(error) if from_cache => {
-                    rejected_revision =
-                        Some((entry.config.revision, entry.routed_schema_raw, error));
+                    rejected_revision = Some((entry, error));
                     cached_only = false;
                     continue;
                 }
@@ -536,22 +528,6 @@ pub async fn handle(
             (entry, Some(records))
         };
         let records = pre_records.expect("validated record count");
-        let held_capacity = match capacity.take() {
-            Some(permit) => permit,
-            None => ingest
-                .queue_kib
-                .clone()
-                .try_acquire_many_owned(body.len().div_ceil(1024).max(1) as u32)
-                .map_err(|_| ApiError::busy())?,
-        };
-        let held_slot = match request_slot.take() {
-            Some(permit) => permit,
-            None => ingest
-                .bodies
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| ApiError::busy())?,
-        };
         let config = &entry.config;
         let routes = config
             .pipeline
@@ -598,7 +574,6 @@ pub async fn handle(
                 payload_sha256,
                 part,
                 reply,
-                _capacity: held_capacity,
             })
             .map_err(|err| {
                 if matches!(err, mpsc::error::TrySendError::Full(_)) {
@@ -607,7 +582,7 @@ pub async fn handle(
                     ApiError::unavailable(anyhow!("batch writer stopped"))
                 }
             })?;
-        drop(held_slot);
+        drop(request_slot.take());
         match response
             .await
             .map_err(|err| ApiError::unavailable(err.into()))?
@@ -788,7 +763,6 @@ fn pack(group: Vec<Queued>) -> Result<Packed> {
             payload_sha256,
             mut part,
             reply,
-            _capacity,
         } = request;
         part.frame = wal.push_with_sha256(
             BatchHeader {
@@ -872,6 +846,67 @@ mod tests {
         assert!(has_hot_shard(group.iter().copied()));
     }
 
+    #[tokio::test]
+    async fn waiting_for_commit_keeps_the_retry_body_within_the_ingest_budget() -> Result<()> {
+        let store = Operator::new(opendal::services::Memory::default())?.finish();
+        let control = Client::new(
+            reqwest::Client::new(),
+            vec!["http://127.0.0.1:1".into()],
+            "test-token-123456".into(),
+        );
+        let (mut ingest, mut batcher) = Ingest::channel(control.clone(), store);
+        ingest.queue_kib = Arc::new(Semaphore::new(1));
+        let runtime = crate::compute::runtime()?;
+        ingest.update_pipeline(
+            "logs",
+            PipelineView {
+                revision: 1,
+                pipeline: serde_json::from_value(serde_json::json!({
+                    "shards": 1, "parallelism": 1, "raw": {"type": "object", "prefix": "logs"}
+                }))?,
+            },
+            None,
+        )?;
+        let api = Api {
+            control,
+            runtime,
+            ingest: Some(ingest),
+            store: None,
+            restore_mode: false,
+            blocked_authorities: Default::default(),
+            inbox_reads: Arc::new(Semaphore::new(1)),
+            overview_cache: Default::default(),
+        };
+        let send = || {
+            handle(
+                State(api.clone()),
+                Path("logs".into()),
+                Request::builder()
+                    .header(header::CONTENT_TYPE, NDJSON)
+                    .body(axum::body::Body::from("{}\n"))
+                    .unwrap(),
+            )
+        };
+        let first = send();
+        tokio::pin!(first);
+        let queued = tokio::select! {
+            Some(item) = batcher.rx.recv() => item,
+            _ = &mut first => panic!("admission failed before enqueue"),
+        };
+        let (_, _, replies) = pack(vec![queued])?;
+        tokio::select! {
+            result = send() => assert!(matches!(result, Err(e) if e.code == StatusCode::TOO_MANY_REQUESTS)),
+            Some(_) = batcher.rx.recv() => panic!("an unconfirmed payload escaped the byte budget"),
+        }
+        drop(replies);
+        assert!(first.await.is_err());
+        tokio::select! {
+            Some(_) = batcher.rx.recv() => (),
+            _ = send() => panic!("capacity was not returned after the failed upload"),
+        }
+        Ok(())
+    }
+
     #[test]
     fn routed_schema_change_refreshes_cached_pipeline_without_source_revision_bump() -> Result<()> {
         let store = Operator::new(opendal::services::Memory::default())?.finish();
@@ -912,6 +947,21 @@ mod tests {
             second.routed_schema.as_ref().unwrap().field(0).data_type(),
             &arrow_schema::DataType::Utf8
         );
+        // Bursts of new streams must not evict every recently refreshed schema.
+        {
+            let mut cache = ingest.cache.write().unwrap();
+            let earlier = cache.pipelines["src"].0 - Duration::from_millis(10);
+            for i in 1..MAX_CACHED_PIPELINES {
+                cache
+                    .pipelines
+                    .insert(i.to_string(), (earlier, first.clone()));
+            }
+        }
+        ingest.update_pipeline("another", second.config.clone(), Some(&schema_v2))?;
+        let cached = ingest
+            .cached_pipeline("src")
+            .context("lost the refreshed route")?;
+        assert_eq!(cached.routed_schema, second.routed_schema);
         Ok(())
     }
 }

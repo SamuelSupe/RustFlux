@@ -28,12 +28,10 @@ impl Stream {
         self.rescaling_from.is_none()
             && self.shards.values().all(|shard| {
                 shard.batches.is_empty()
+                    && shard.omitted_batches == 0
                     && !shard.raw.leased(now)
                     && !shard.compute.leased(now)
-                    && !shard
-                        .ready_windows
-                        .iter()
-                        .any(|key| shard.windows[key].timer_fired)
+                    && shard.ready_windows.is_empty()
             })
     }
 
@@ -104,6 +102,26 @@ impl Stream {
                 }
             )
         })
+    }
+
+    // A metadata-only change does not wake a worker, but an older cut can no
+    // longer certify suspension. Let its upload finish before taking a new cut.
+    pub(super) fn invalidate_final_checkpoint(&mut self) -> bool {
+        if let Some(job) = &mut self.job
+            && matches!(
+                job.phase,
+                JobPhase::Suspended { .. }
+                    | JobPhase::Draining {
+                        checkpoint_epoch: Some(_)
+                    }
+            )
+        {
+            job.phase = JobPhase::Draining {
+                checkpoint_epoch: None,
+            };
+            return true;
+        }
+        false
     }
 
     pub(super) fn capture_final_checkpoint(&mut self, epoch: u64) {

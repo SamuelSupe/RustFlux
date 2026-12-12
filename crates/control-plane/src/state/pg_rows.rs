@@ -21,7 +21,7 @@ pub(crate) struct PackedRows {
 // lane's cursor and scheduling hints.
 pub(crate) const BATCH_HEAD: i64 = (super::batches::MAX_BATCHES + 1) as i64;
 
-pub(crate) enum StoredPlans {
+pub(super) enum StoredPlans {
     Inline,
     Table(Plans),
 }
@@ -286,28 +286,24 @@ impl Catalog {
             }
         }
         c.rebuild_indexes();
-        Ok(c)
-    }
-
-    pub(crate) fn pg_stored_plans(&self, rows: &Rows) -> Result<BTreeMap<String, StoredPlans>> {
-        let mut formats = BTreeMap::new();
-        for (name, stream) in &self.streams {
-            if let Some(body) = rows.get(&(STREAM, name.clone(), "plans".into())) {
-                formats.insert(name.clone(), StoredPlans::Table(decode(body)?));
+        for (name, stream) in &mut c.streams {
+            if let Some(table) = plans.remove(name) {
+                // Keep the same Arc identities that were used to decode batch and window rows.
+                stream.pg_plans = Some(StoredPlans::Table(table));
             } else if stream.shards.values().any(|shard| {
                 !shard.compute.backlog.sequences.is_empty() || !shard.windows.is_empty()
             }) {
                 // Legacy rows outside the projection must keep the same inline format.
-                formats.insert(name.clone(), StoredPlans::Inline);
+                stream.pg_plans = Some(StoredPlans::Inline);
             }
         }
-        Ok(formats)
+        Ok(c)
     }
 
     pub(crate) fn pg_pack(
         self,
         full: bool,
-        stored_plans: &BTreeMap<String, StoredPlans>,
+        mut projected: Option<&mut Rows>,
     ) -> Result<PackedRows> {
         let mut rows = Rows::new();
         let mut refs = RowRefs::new();
@@ -341,6 +337,7 @@ impl Catalog {
             }
         }
         for (name, mut stream) in self.streams {
+            stream.store_queues();
             // Presence hints are deliberately conservative. The state machine rechecks eligibility under lock.
             for (key, present) in [
                 (
@@ -404,7 +401,7 @@ impl Catalog {
                 refs.insert((STREAM, name.clone(), field.clone()), isolation_refs(&item));
                 put(&mut rows, STREAM, &name, &field, &item)?;
             }
-            let retained = stored_plans.get(&name);
+            let retained = projected.as_ref().and(stream.pg_plans.as_ref());
             let indices = if matches!(retained, Some(StoredPlans::Inline)) {
                 None
             } else {
@@ -420,7 +417,13 @@ impl Catalog {
                         .chain(shard.windows.values().map(|window| &window.compute))
                 });
                 let table = crate::manifest::PlanTable::append_to(prefix, all)?;
-                if !table.plans.is_empty() {
+                if !prefix.is_empty()
+                    && table.plans.len() == prefix.len()
+                    && let Some(old) = projected.as_deref_mut()
+                {
+                    // Exclude the unchanged dictionary from both sides of the write diff.
+                    old.remove(&(STREAM, name.clone(), "plans".into()));
+                } else if !table.plans.is_empty() {
                     put(&mut rows, STREAM, &name, "plans", &table.plans)?;
                 }
                 Some(table.indices)
@@ -490,6 +493,16 @@ pub(crate) fn renew_header(bytes: &[u8], work: &WorkId, now: u64) -> Result<Outc
     let mut header = Vec::with_capacity(bytes.len() + 16);
     crate::snapshot_codec::write(&mut header, &stream)?;
     Ok(Ok(header))
+}
+
+pub(crate) fn invalidate_final_header(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut stream: Stream = crate::snapshot_codec::read(bytes)?;
+    if !stream.invalidate_final_checkpoint() {
+        return Ok(None);
+    }
+    let mut header = Vec::with_capacity(bytes.len());
+    crate::snapshot_codec::write(&mut header, &stream)?;
+    Ok(Some(header))
 }
 
 pub(crate) fn expire_object(bytes: &[u8], now: u64, trim: bool) -> Result<Option<Vec<u8>>> {

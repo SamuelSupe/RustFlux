@@ -5,6 +5,7 @@ mod expiry;
 mod leases;
 mod lifecycle;
 mod objects;
+mod pg_queues;
 pub(crate) mod pg_rows;
 mod recovery;
 mod restore;
@@ -69,6 +70,10 @@ struct Stream {
     compute_revision: u64,
     high: u64,
     bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pg_queues: Option<BTreeMap<u16, pg_queues::QueueSummary>>,
+    #[serde(skip)]
+    pg_plans: Option<pg_rows::StoredPlans>,
     #[serde(skip)]
     window_totals: windows::WindowTotals,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -112,9 +117,13 @@ struct Stream {
 #[derive(Default, Deserialize, Serialize)]
 struct Shard {
     batches: BTreeMap<u64, Pending>,
+    #[serde(skip)]
+    omitted_batches: usize,
     windows: BTreeMap<String, Window>,
     #[serde(skip)]
     ready_windows: BTreeSet<String>,
+    #[serde(skip)]
+    waiting_events: BTreeSet<(u64, String)>,
     raw: Progress,
     compute: Progress,
 }
@@ -217,8 +226,8 @@ impl Catalog {
             stream.rebuild_window_totals();
         }
         self.rebuild_lease_tokens();
-        self.rebuild_backlogs();
         self.rebuild_timers();
+        self.rebuild_backlogs();
         self.rebuild_manifest_pins();
         self.rebuild_isolated_objects();
         self.rebuild_expirations();
@@ -438,6 +447,9 @@ impl Catalog {
             if s.config.pipeline.shards != pipeline.shards {
                 return Err(Problem::Conflict);
             }
+            if s.config.pipeline != pipeline {
+                s.invalidate_final_checkpoint();
+            }
             if s.config.pipeline.idle_suspend_ms != pipeline.idle_suspend_ms {
                 s.configure_job(pipeline.idle_suspend_ms.is_some());
                 s.config.pipeline.idle_suspend_ms = pipeline.idle_suspend_ms;
@@ -502,6 +514,9 @@ impl Catalog {
         let s = self.streams.get_mut(stream).ok_or(Problem::NotFound)?;
         if parallelism == 0 || parallelism > s.config.pipeline.shards {
             return Err(Problem::Invalid);
+        }
+        if s.config.pipeline.parallelism != parallelism {
+            s.invalidate_final_checkpoint();
         }
         if let Some(now) = now {
             s.schedule_rescale(
@@ -992,6 +1007,7 @@ impl Catalog {
             let previous = entry.until;
             let next = now + DEDUP_MS;
             entry.until = next;
+            stream.invalidate_final_checkpoint();
             stream.schedule_dedup_expiry(previous, next, key.clone());
             self.expirations.reschedule(
                 previous,
@@ -1183,7 +1199,7 @@ impl Stream {
             status
                 .delivery_failures
                 .extend(shard.compute.delivery_failure.clone());
-            status.pending_batches += shard.batches.len();
+            status.pending_batches += shard.batches.len() + shard.omitted_batches;
             let raw = &shard.raw.backlog;
             let compute = &shard.compute.backlog;
             status.raw_cursor = status.raw_cursor.min(raw.cursor(self.high));
@@ -1245,6 +1261,8 @@ impl Stream {
             compute_revision: config.revision,
             high: 0,
             bytes: 0,
+            pg_queues: None,
+            pg_plans: None,
             window_totals: windows::WindowTotals::default(),
             window_rejections: 0,
             shards: BTreeMap::new(),
@@ -1273,12 +1291,10 @@ impl Stream {
     }
 
     fn has_lane_work(&self, lane: Lane) -> bool {
-        match lane {
-            Lane::Raw => self.backlog_batches[Lane::Raw.index()] > 0,
-            Lane::Compute => {
-                self.backlog_batches[Lane::Compute.index()] > 0 || self.window_totals.count > 0
-            }
-        }
+        self.backlog_batches[lane.index()] > 0
+            || (lane == Lane::Compute
+                && self.window_totals.count > 0
+                && self.shards.values().any(|s| !s.ready_windows.is_empty()))
     }
 
     fn receipt(&self, key: &str, digest: [u8; 32], now: u64) -> Outcome<Option<Receipt>> {
@@ -1396,8 +1412,14 @@ impl Stream {
                 self.window_rejections = self.window_rejections.saturating_add(1);
                 return Err(Problem::WindowCapacity);
             }
-            if shard.ready_windows.remove(&key) {
-                window_timers.remove(&(end_ms, part.stream.clone(), owner, key.clone()));
+            if let Some(window) = existing.filter(|w| w.pending == 0) {
+                if window.timer_fired {
+                    shard.ready_windows.remove(&key);
+                } else if window.compute.event_time {
+                    shard.waiting_events.remove(&(end_ms, key.clone()));
+                } else {
+                    window_timers.remove(&(end_ms, part.stream.clone(), owner, key.clone()));
+                }
             }
             let entry = shard.windows.entry(key.clone()).or_insert_with(|| Window {
                 start_ms,
@@ -1583,10 +1605,7 @@ impl Shard {
             return None;
         }
         if lane == Lane::Compute
-            && let Some(key) = self
-                .ready_windows
-                .iter()
-                .find(|key| self.windows[*key].timer_fired)
+            && let Some(key) = self.ready_windows.first()
         {
             return Some(Target::Window(key.clone()));
         }
