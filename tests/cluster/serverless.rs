@@ -116,7 +116,9 @@ impl Engine {
 
     async fn suspended(&self, name: &str, high: u64, windows: usize) -> Result<Status> {
         eventually(
-            "job is suspended with a published manifest and zero worker processes",
+            &format!(
+                "{name} suspended at {high} with {windows} open windows, a published manifest and zero workers"
+            ),
             || async {
                 let state = self.state(name).await?;
                 let final_cut = match state.job.as_ref().map(|job| &job.phase) {
@@ -259,6 +261,10 @@ async fn zero_worker_job_wakes_on_input_and_wall_window_after_s3_only_restore() 
         input_wake.epoch
     );
 
+    // The restored job must stay asleep until its saved deadline. Counting that
+    // wait against worker startup makes the test depend on window alignment.
+    let until_fire = next_window.saturating_sub(control_plane::now_ms());
+    sleep(Duration::from_millis(until_fire)).await;
     let after_timer = engine.suspended("sleep", 2, 0).await?;
     let timer_wake = after_timer.job.unwrap().last_wake.unwrap();
     assert_eq!(timer_wake.source, WakeSource::Window);
